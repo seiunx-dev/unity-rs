@@ -66,6 +66,7 @@ pub mod type_tree;
 pub mod type_tree_dump;
 pub mod unity_cn;
 pub mod unity_version;
+pub mod unityfs_audit;
 /// Vendored third-party decoders; see the module documentation for why.
 mod vendor;
 mod version_gate;

@@ -13,11 +13,13 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
 STUB = ROOT / "crates/unity-rs-python/python/unity_rs/__init__.pyi"
 CONSUMER = ROOT / "crates/unity-rs-python/tests/typecheck_api.py"
 CORE_STUDIO = ROOT / "crates/unity-rs-core/src/studio.rs"
+CORE_AUDIT_SOURCE = ROOT / "crates/unity-rs-core/src/unityfs_audit.rs"
+CORE_BUNDLE_SOURCE = ROOT / "crates/unity-rs-core/src/bundle.rs"
+CORE_LIB_SOURCE = ROOT / "crates/unity-rs-core/src/lib.rs"
 PYTHON_BINDING = ROOT / "crates/unity-rs-python/src/lib.rs"
 
 PY_READ_RESOURCE = "UnityRs.read_resource"
@@ -156,6 +158,26 @@ INTENTIONAL_RUST_ONLY = {
         "returns a borrowed Rust StudioObject; Python exposes object_index as "
         "metadata but reads use the managed-compatible file/path key"
     ),
+}
+
+# The opt-in evidence report is a Rust-only Core diagnostic. Binding it before
+# an application schema and explicit non-completeness handling are reviewed
+# would create cross-language copies and encourage callers to treat its rows as
+# asset or clip coverage.
+CORE_AUDIT_RUST_ONLY_DISPOSITION = {
+    "unityfs_audit::audit_unityfs_v8_snapshot": (
+        "owned-snapshot forensic observation only; intentionally not wired to Python"
+    ),
+    "unityfs_audit::UnityFsAuditLimits": "Rust-only bounded observer configuration",
+    "unityfs_audit::AuditByteDomain": "Rust-only observation coordinate metadata",
+    "unityfs_audit::AuditReasonCode": "Rust-only explicit unknown and error classifications",
+    "unityfs_audit::AuditFinding": "Rust-only bounded evidence report rows",
+    "unityfs_audit::AuditObjectIdentity": "Rust-only serialized object-table observations",
+    "unityfs_audit::SerializedV22Observation": "Rust-only v22 candidate observations",
+    "unityfs_audit::UnityFsAuditReport": "Rust-only report with no completeness assertion",
+}
+CORE_AUDIT_BUNDLE_RUST_ONLY_DISPOSITION = {
+    "bundle::BlocksInfoObservation": "Rust-only exact known-field consumption observation",
 }
 
 CORE_IMPL_RANGES = (
@@ -508,6 +530,60 @@ def validate_core_mapping(core_source: str, stub_source: str) -> tuple[int, int]
     return len(core), len(INTENTIONAL_RUST_ONLY)
 
 
+def _public_declaration_names(source: str) -> set[str]:
+    names: set[str] = set()
+    for line in source.splitlines():
+        parts = line.strip().split()
+        if len(parts) < 3 or parts[0] != "pub":
+            continue
+        if parts[1] not in {"fn", "struct", "enum"}:
+            continue
+        name = parts[2].split("(", 1)[0].split("<", 1)[0]
+        if name.isidentifier():
+            names.add(name)
+    return names
+
+
+def validate_audit_api_disposition(
+    audit_source: str,
+    bundle_source: str,
+    lib_source: str,
+    audit_disposition: dict[str, str],
+    bundle_disposition: dict[str, str],
+) -> int:
+    """Keep the evidence-only Core API explicitly Rust-only on both bindings."""
+    if "pub mod unityfs_audit;" not in lib_source:
+        raise AuditError("Core does not export the opt-in UnityFS audit module")
+    audit_expected = {
+        key.split("::", 1)[1]
+        for key in audit_disposition
+        if key.startswith("unityfs_audit::")
+    }
+    audit_declared = _public_declaration_names(audit_source)
+    if audit_expected != audit_declared:
+        missing = sorted(audit_declared - audit_expected)
+        stale = sorted(audit_expected - audit_declared)
+        raise AuditError(
+            "UnityFS audit API disposition differs from public Core declarations "
+            f"(unclassified: {missing}; stale: {stale})"
+        )
+    bundle_expected = {
+        key.split("::", 1)[1]
+        for key in bundle_disposition
+        if key.startswith("bundle::")
+    }
+    bundle_declared = _public_declaration_names(bundle_source)
+    missing_bundle = sorted(bundle_expected - bundle_declared)
+    if missing_bundle:
+        raise AuditError(
+            "UnityFS bundle audit API disposition is stale: " + ", ".join(missing_bundle)
+        )
+    all_dispositions = {**audit_disposition, **bundle_disposition}
+    if any(not reason.strip() for reason in all_dispositions.values()):
+        raise AuditError("Core audit API dispositions require concrete Rust-only reasons")
+    return len(all_dispositions)
+
+
 def consumed_members(source: str) -> tuple[set[str], set[str]]:
     tree = ast.parse(source, feature_version=(3, 9))
     consumer = next(
@@ -592,6 +668,13 @@ def main() -> None:
             CORE_STUDIO.read_text(encoding="utf-8"),
             STUB.read_text(encoding="utf-8"),
         )
+        audit_apis = validate_audit_api_disposition(
+            CORE_AUDIT_SOURCE.read_text(encoding="utf-8"),
+            CORE_BUNDLE_SOURCE.read_text(encoding="utf-8"),
+            CORE_LIB_SOURCE.read_text(encoding="utf-8"),
+            CORE_AUDIT_RUST_ONLY_DISPOSITION,
+            CORE_AUDIT_BUNDLE_RUST_ONLY_DISPOSITION,
+        )
         validate_texture_gil_boundary(PYTHON_BINDING.read_text(encoding="utf-8"))
         validate_sprite_atlas_gil_boundary(
             PYTHON_BINDING.read_text(encoding="utf-8")
@@ -611,6 +694,7 @@ def main() -> None:
         "Python API surface audit passed "
         f"({methods} methods, {properties} properties; "
         f"{core_methods} Core methods classified, {rust_only} Rust-only; "
+        f"{audit_apis} evidence-only Core audit APIs intentionally Rust-only; "
         "texture rows, SpriteAtlas tables, binary payloads, Cubism JSON and "
         "result tables detached)"
     )

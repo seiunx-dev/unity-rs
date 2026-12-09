@@ -1,5 +1,7 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{Read, Seek};
+use std::rc::Rc;
 use std::str::FromStr;
 
 use crate::endian::{Endian, EndianReader, checked_length};
@@ -239,12 +241,217 @@ pub struct SerializedFile {
     pub strict_unity_versions: bool,
 }
 
+pub(crate) struct SerializedFileObservation {
+    pub(crate) file: SerializedFile,
+    pub(crate) metadata_known_bytes_consumed: u64,
+    pub(crate) metadata_declared_bytes: u64,
+}
+
+/// Hard-capped cumulative parser-work ceilings for a sequence of observation
+/// parses. The ordinary loader never receives this budget. Individual files
+/// retain their `SerializedParseLimits`; these totals also bound repeated work
+/// across files before record vectors or strings are allocated. Row vectors
+/// reserve twice their element-size estimate, the type index reserves three
+/// times its key/value estimate, string bytes reserve up to 3x raw UTF-8 bytes
+/// (replacement expansion), and all such allocations consume
+/// `allocation_bytes`. These are conservative logical reservations, not RSS.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SerializedObservationLimits {
+    pub(crate) metadata_bytes: u64,
+    pub(crate) types: usize,
+    pub(crate) script_types: usize,
+    pub(crate) externals: usize,
+    pub(crate) reference_types: usize,
+    pub(crate) type_dependencies: usize,
+    pub(crate) type_tree_nodes: usize,
+    pub(crate) type_tree_string_buffer_bytes: usize,
+    /// String-byte reservations include a 3x upper bound for UTF-8 replacement.
+    pub(crate) materialized_string_bytes: usize,
+    pub(crate) resolved_string_bytes: usize,
+    /// Conservative cumulative allocation reservation, not RSS measurement.
+    pub(crate) allocation_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+enum ObservationBudgetKind {
+    MetadataBytes,
+    Types,
+    ScriptTypes,
+    Externals,
+    ReferenceTypes,
+    TypeDependencies,
+    TypeTreeNodes,
+    TypeTreeStringBufferBytes,
+    MaterializedStringBytes,
+    ResolvedStringBytes,
+    AllocationBytes,
+}
+
+impl ObservationBudgetKind {
+    const COUNT: usize = 11;
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::MetadataBytes => "serialized metadata bytes",
+            Self::Types => "serialized types",
+            Self::ScriptTypes => "serialized script types",
+            Self::Externals => "serialized externals",
+            Self::ReferenceTypes => "serialized reference types",
+            Self::TypeDependencies => "serialized type dependencies",
+            Self::TypeTreeNodes => "serialized type-tree nodes",
+            Self::TypeTreeStringBufferBytes => "serialized type-tree string-buffer bytes",
+            Self::MaterializedStringBytes => "serialized materialized-string bytes",
+            Self::ResolvedStringBytes => "serialized resolved-string bytes",
+            Self::AllocationBytes => "serialized parser allocation bytes",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SerializedObservationBudgetState {
+    limits: [u64; ObservationBudgetKind::COUNT],
+    used: [u64; ObservationBudgetKind::COUNT],
+    exhausted: Option<ObservationBudgetKind>,
+}
+
+/// One shared, non-refundable work ledger for all serialized entries in an
+/// audit. Clones refer to the same counters; a failed parse never resets them.
+#[derive(Debug, Clone)]
+pub(crate) struct SerializedObservationBudget {
+    state: Rc<RefCell<SerializedObservationBudgetState>>,
+}
+
+impl SerializedObservationBudget {
+    pub(crate) fn new(limits: SerializedObservationLimits) -> Self {
+        let limits = [
+            limits.metadata_bytes,
+            usize_as_u64(limits.types),
+            usize_as_u64(limits.script_types),
+            usize_as_u64(limits.externals),
+            usize_as_u64(limits.reference_types),
+            usize_as_u64(limits.type_dependencies),
+            usize_as_u64(limits.type_tree_nodes),
+            usize_as_u64(limits.type_tree_string_buffer_bytes),
+            usize_as_u64(limits.materialized_string_bytes),
+            usize_as_u64(limits.resolved_string_bytes),
+            limits.allocation_bytes,
+        ];
+        Self {
+            state: Rc::new(RefCell::new(SerializedObservationBudgetState {
+                limits,
+                used: [0; ObservationBudgetKind::COUNT],
+                exhausted: None,
+            })),
+        }
+    }
+
+    fn charge(&self, kind: ObservationBudgetKind, amount: u64) -> Result<()> {
+        let mut state = self.state.borrow_mut();
+        if let Some(exhausted) = state.exhausted {
+            return Err(observation_budget_error(exhausted));
+        }
+        let index = kind as usize;
+        let limit = state.limits[index];
+        let Some(next) = state.used[index].checked_add(amount) else {
+            state.used[index] = limit;
+            state.exhausted = Some(kind);
+            return Err(observation_budget_error(kind));
+        };
+        if next > limit {
+            // Reserve the entire remaining quota on denial. Later entries may
+            // not retry a denied amount or make a failed parse look complete.
+            state.used[index] = limit;
+            state.exhausted = Some(kind);
+            return Err(observation_budget_error(kind));
+        }
+        state.used[index] = next;
+        Ok(())
+    }
+
+    pub(crate) fn exceeded(&self) -> Option<(&'static str, u64, u64)> {
+        let state = self.state.borrow();
+        let kind = state.exhausted?;
+        let index = kind as usize;
+        Some((kind.label(), state.used[index], state.limits[index]))
+    }
+
+    #[cfg(test)]
+    fn used(&self, kind: ObservationBudgetKind) -> u64 {
+        self.state.borrow().used[kind as usize]
+    }
+}
+
+fn observation_budget_error(kind: ObservationBudgetKind) -> Error {
+    Error::invalid_data(format!(
+        "shared serialized observation {} budget exceeded",
+        kind.label()
+    ))
+}
+
+fn usize_as_u64(value: usize) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
+}
+
 #[derive(Debug, Default)]
 struct SerializedParseBudget {
     type_tree_nodes: usize,
     type_tree_string_buffer_bytes: usize,
     resolved_type_tree_string_bytes: usize,
     materialized_metadata_string_bytes: usize,
+    type_dependencies: usize,
+    materialized_string_reservation_bytes: usize,
+    resolved_string_reservation_bytes: usize,
+    observation: Option<SerializedObservationBudget>,
+}
+
+impl SerializedParseBudget {
+    fn charge_rows<T>(&self, kind: ObservationBudgetKind, count: usize) -> Result<()> {
+        let Some(observation) = &self.observation else {
+            return Ok(());
+        };
+        observation.charge(kind, usize_as_u64(count))?;
+        self.charge_array_allocation::<T>(count)
+    }
+
+    fn charge_array_allocation<T>(&self, count: usize) -> Result<()> {
+        let Some(observation) = &self.observation else {
+            return Ok(());
+        };
+        let allocation_bytes = count
+            .checked_mul(std::mem::size_of::<T>())
+            .and_then(|bytes| bytes.checked_mul(2))
+            .ok_or_else(|| {
+                Error::invalid_data("serialized observation allocation estimate overflowed")
+            })?;
+        observation.charge(
+            ObservationBudgetKind::AllocationBytes,
+            usize_as_u64(allocation_bytes),
+        )
+    }
+
+    fn charge_allocation(&self, bytes: usize) -> Result<()> {
+        if let Some(observation) = &self.observation {
+            observation.charge(ObservationBudgetKind::AllocationBytes, usize_as_u64(bytes))?;
+        }
+        Ok(())
+    }
+
+    fn charge_type_dependencies(&mut self, count: usize, per_file_limit: usize) -> Result<()> {
+        if self.observation.is_some() {
+            let next = self
+                .type_dependencies
+                .checked_add(count)
+                .ok_or_else(|| Error::invalid_data("per-file type dependency count overflowed"))?;
+            if next > per_file_limit {
+                return Err(Error::invalid_data(format!(
+                    "serialized file type dependencies exceed the {per_file_limit} per-file observation limit"
+                )));
+            }
+            self.type_dependencies = next;
+        }
+        self.charge_rows::<i32>(ObservationBudgetKind::TypeDependencies, count)
+    }
 }
 
 struct OpenSerializedMetadata {
@@ -264,6 +471,7 @@ struct SerializedPreamble {
 fn open_serialized_metadata(
     region: &Region,
     limits: SerializedParseLimits,
+    observation: Option<SerializedObservationBudget>,
 ) -> Result<OpenSerializedMetadata> {
     let mut root_reader = EndianReader::new(region.cursor(), Endian::Big);
     let header = SerializedFileHeader::read(&mut root_reader)?;
@@ -280,6 +488,9 @@ fn open_serialized_metadata(
             limits.maximum_metadata_bytes
         )));
     }
+    if let Some(budget) = &observation {
+        budget.charge(ObservationBudgetKind::MetadataBytes, metadata_length)?;
+    }
     let metadata = region.subregion(metadata_start, metadata_length)?;
     let endian = if header.endianness == 0 {
         Endian::Little
@@ -290,7 +501,10 @@ fn open_serialized_metadata(
         header,
         metadata_start,
         reader: EndianReader::new(metadata.cursor(), endian),
-        budget: SerializedParseBudget::default(),
+        budget: SerializedParseBudget {
+            observation,
+            ..SerializedParseBudget::default()
+        },
     })
 }
 
@@ -370,6 +584,7 @@ fn read_serialized_types(
         "serialized type",
         minimum_serialized_type_size(version, type_tree_enabled, false),
     )?;
+    budget.charge_rows::<SerializedType>(ObservationBudgetKind::Types, count)?;
     let mut types = reserve_vec(count, "serialized types")?;
     for _ in 0..count {
         types.push(read_serialized_type(
@@ -382,6 +597,12 @@ fn read_serialized_types(
         )?);
     }
     let mut index = HashMap::new();
+    let index_allocation_bytes = types
+        .len()
+        .checked_mul(std::mem::size_of::<(i32, usize)>())
+        .and_then(|bytes| bytes.checked_mul(3))
+        .ok_or_else(|| Error::invalid_data("serialized type index estimate overflowed"))?;
+    budget.charge_allocation(index_allocation_bytes)?;
     index
         .try_reserve(types.len())
         .map_err(|error| Error::invalid_data(format!("cannot allocate type index: {error}")))?;
@@ -411,13 +632,37 @@ fn read_serialized_objects(
     types: &[SerializedType],
     type_index_by_class_id: &HashMap<i32, usize>,
     limits: &SerializedParseLimits,
-) -> Result<Vec<ObjectInfo>> {
-    let count = read_record_count(
-        reader,
-        limits.maximum_objects,
-        "serialized object",
-        minimum_object_info_size(header.version, big_id_enabled),
-    )?;
+    reject_duplicates: bool,
+    remaining_observed_objects: Option<&mut usize>,
+    budget: &SerializedParseBudget,
+) -> Result<Option<Vec<ObjectInfo>>> {
+    let minimum_record_size = minimum_object_info_size(header.version, big_id_enabled);
+    let count = if let Some(remaining) = remaining_observed_objects {
+        let count = checked_length(reader.read_i32()?, "serialized object")?;
+        let charged = count.min(*remaining);
+        *remaining -= charged;
+        if charged != count || count > limits.maximum_objects {
+            return Ok(None);
+        }
+        let required = u64::try_from(count)
+            .map_err(|_| Error::invalid_data("serialized object count does not fit u64"))?
+            .checked_mul(minimum_record_size)
+            .ok_or_else(|| Error::invalid_data("serialized object minimum size overflowed"))?;
+        if required > reader.remaining()? {
+            return Err(Error::invalid_data(format!(
+                "serialized object count {count} requires at least {required} bytes but fewer remain"
+            )));
+        }
+        count
+    } else {
+        read_record_count(
+            reader,
+            limits.maximum_objects,
+            "serialized object",
+            minimum_record_size,
+        )?
+    };
+    budget.charge_array_allocation::<ObjectInfo>(count)?;
     let mut objects = reserve_vec(count, "serialized objects")?;
     for _ in 0..count {
         objects.push(read_serialized_object(
@@ -429,8 +674,10 @@ fn read_serialized_objects(
             type_index_by_class_id,
         )?);
     }
-    reject_duplicate_path_ids(&objects)?;
-    Ok(objects)
+    if reject_duplicates {
+        reject_duplicate_path_ids(&objects)?;
+    }
+    Ok(Some(objects))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -545,6 +792,7 @@ fn read_script_types(
     version: SerializedFileFormatVersion,
     metadata_start: u64,
     limits: &SerializedParseLimits,
+    budget: &SerializedParseBudget,
 ) -> Result<Vec<ScriptIdentifier>> {
     if version < SerializedFileFormatVersion::HAS_SCRIPT_TYPE_INDEX {
         return Ok(Vec::new());
@@ -555,6 +803,7 @@ fn read_script_types(
         "serialized script type",
         if version.0 < 14 { 8 } else { 12 },
     )?;
+    budget.charge_rows::<ScriptIdentifier>(ObservationBudgetKind::ScriptTypes, count)?;
     let mut values = reserve_vec(count, "serialized script types")?;
     for _ in 0..count {
         let local_serialized_file_index = reader.read_i32()?;
@@ -584,6 +833,7 @@ fn read_externals(
         "serialized external",
         if version.0 >= 6 { 22 } else { 21 },
     )?;
+    budget.charge_rows::<ExternalFile>(ObservationBudgetKind::Externals, count)?;
     let mut externals = reserve_vec(count, "serialized externals")?;
     for _ in 0..count {
         externals.push(read_external(reader, version, limits, budget)?);
@@ -636,6 +886,7 @@ fn read_reference_types(
         "serialized reference type",
         minimum_serialized_type_size(version, type_tree_enabled, true),
     )?;
+    budget.charge_rows::<SerializedType>(ObservationBudgetKind::ReferenceTypes, count)?;
     let mut values = reserve_vec(count, "serialized reference types")?;
     for _ in 0..count {
         values.push(read_serialized_type(
@@ -695,15 +946,55 @@ impl SerializedFile {
     /// a missing version when no source has one.
     // Metadata is deliberately kept as one linear transaction: every version
     // gate changes the byte position consumed by all fields that follow.
-    #[allow(clippy::too_many_lines)]
     pub fn open_with_options(region: Region, options: SerializedOpenOptions) -> Result<Self> {
+        Self::open_with_options_internal(region, options, true, None, None).and_then(
+            |observation| {
+                observation
+                    .map(|observation| observation.file)
+                    .ok_or_else(|| {
+                        Error::invalid_data("legacy serialized open exhausted an audit budget")
+                    })
+            },
+        )
+    }
+
+    /// Opens a serialized file for read-only coverage observations.
+    ///
+    /// Unlike normal loading, this retains duplicate Path IDs so the observer
+    /// can report every table row and identify the duplicate explicitly. This
+    /// is crate-private and is not used by legacy loading.
+    pub(crate) fn open_for_observation(
+        region: Region,
+        options: SerializedOpenOptions,
+        remaining_objects: &mut usize,
+        observation_budget: SerializedObservationBudget,
+    ) -> Result<Option<SerializedFileObservation>> {
+        Self::open_with_options_internal(
+            region,
+            options,
+            false,
+            Some(remaining_objects),
+            Some(observation_budget),
+        )
+    }
+
+    // Keeping the header, metadata cursor, and object table in one linear
+    // routine makes the format's position transitions auditable.
+    #[allow(clippy::too_many_lines)]
+    fn open_with_options_internal(
+        region: Region,
+        options: SerializedOpenOptions,
+        reject_duplicate_path_ids: bool,
+        remaining_observed_objects: Option<&mut usize>,
+        observation_budget: Option<SerializedObservationBudget>,
+    ) -> Result<Option<SerializedFileObservation>> {
         let SerializedOpenOptions {
             limits,
             unity_version_override,
             bundle_version_hint,
             strict_unity_versions,
         } = options;
-        let mut metadata = open_serialized_metadata(&region, limits)?;
+        let mut metadata = open_serialized_metadata(&region, limits, observation_budget)?;
         let preamble = read_serialized_preamble(
             &mut metadata.reader,
             metadata.header.version,
@@ -720,7 +1011,7 @@ impl SerializedFile {
             &mut metadata.budget,
         )?;
         let big_id_enabled = read_big_id_enabled(&mut metadata.reader, metadata.header.version)?;
-        let objects = read_serialized_objects(
+        let Some(objects) = read_serialized_objects(
             &mut metadata.reader,
             &metadata.header,
             metadata.metadata_start,
@@ -728,12 +1019,19 @@ impl SerializedFile {
             &types,
             &type_index_by_class_id,
             &limits,
-        )?;
+            reject_duplicate_path_ids,
+            remaining_observed_objects,
+            &metadata.budget,
+        )?
+        else {
+            return Ok(None);
+        };
         let script_types = read_script_types(
             &mut metadata.reader,
             metadata.header.version,
             metadata.metadata_start,
             &limits,
+            &metadata.budget,
         )?;
         let externals = read_externals(
             &mut metadata.reader,
@@ -754,24 +1052,30 @@ impl SerializedFile {
             &limits,
             &mut metadata.budget,
         )?;
+        let metadata_known_bytes_consumed = metadata.reader.position()?;
+        let metadata_declared_bytes = metadata.reader.len()?;
         consume_metadata_tail(&mut metadata.reader)?;
 
-        Ok(Self {
-            region,
-            header: metadata.header,
-            unity_version_string: preamble.unity_version_string,
-            unity_version: preamble.unity_version,
-            target_platform: preamble.target_platform,
-            type_tree_enabled: preamble.type_tree_enabled,
-            types,
-            big_id_enabled,
-            objects,
-            script_types,
-            externals,
-            reference_types,
-            user_information,
-            strict_unity_versions,
-        })
+        Ok(Some(SerializedFileObservation {
+            file: Self {
+                region,
+                header: metadata.header,
+                unity_version_string: preamble.unity_version_string,
+                unity_version: preamble.unity_version,
+                target_platform: preamble.target_platform,
+                type_tree_enabled: preamble.type_tree_enabled,
+                types,
+                big_id_enabled,
+                objects,
+                script_types,
+                externals,
+                reference_types,
+                user_information,
+                strict_unity_versions,
+            },
+            metadata_known_bytes_consumed,
+            metadata_declared_bytes,
+        }))
     }
     #[must_use]
     pub const fn region(&self) -> &Region {
@@ -1309,6 +1613,7 @@ fn read_serialized_type_dependencies<R: Read + Seek>(
         "type dependency",
         4,
     )?;
+    budget.charge_type_dependencies(count, limits.maximum_type_dependencies)?;
     let mut dependencies = reserve_vec(count, "type dependencies")?;
     for _ in 0..count {
         dependencies.push(reader.read_i32()?);
@@ -1330,6 +1635,17 @@ fn read_type_tree_blob<R: Read + Seek>(
     )?;
     charge_type_tree_nodes(node_count, limits, budget)?;
     charge_type_tree_string_buffer(string_buffer_size, limits, budget)?;
+    budget.charge_rows::<TypeTreeNode>(ObservationBudgetKind::TypeTreeNodes, node_count)?;
+    if let Some(observation) = &budget.observation {
+        observation.charge(
+            ObservationBudgetKind::TypeTreeStringBufferBytes,
+            usize_as_u64(string_buffer_size),
+        )?;
+        let allocation_bytes = string_buffer_size.checked_mul(2).ok_or_else(|| {
+            Error::invalid_data("type-tree string-buffer allocation estimate overflowed")
+        })?;
+        budget.charge_allocation(allocation_bytes)?;
+    }
     let node_size = if version >= SerializedFileFormatVersion::TYPE_TREE_NODE_WITH_TYPE_FLAGS {
         32_u64
     } else {
@@ -1381,20 +1697,20 @@ fn read_type_tree_blob<R: Read + Seek>(
     }
     let string_buffer = reader.read_bytes(string_buffer_size)?;
     for node in &mut nodes {
-        node.type_name = resolve_type_tree_string(
+        node.type_name = resolve_type_tree_string_for_parse(
             &string_buffer,
             node.type_string_offset.expect("blob nodes have an offset"),
+            limits,
+            budget,
             limits.maximum_string_bytes,
         )?;
-        charge_materialized_metadata_string(node.type_name.len(), limits, budget)?;
-        charge_type_tree_string_budget(node.type_name.len(), limits, budget)?;
-        node.field_name = resolve_type_tree_string(
+        node.field_name = resolve_type_tree_string_for_parse(
             &string_buffer,
             node.name_string_offset.expect("blob nodes have an offset"),
+            limits,
+            budget,
             limits.maximum_string_bytes,
         )?;
-        charge_materialized_metadata_string(node.field_name.len(), limits, budget)?;
-        charge_type_tree_string_budget(node.field_name.len(), limits, budget)?;
     }
     validate_blob_type_tree_levels(&nodes)?;
 
@@ -1419,6 +1735,7 @@ fn read_type_tree_recursive<R: Read + Seek>(
 
     let mut remaining_children = Vec::new();
     if root_children != 0 {
+        budget.charge_array_allocation::<usize>(1)?;
         remaining_children.try_reserve(1).map_err(|error| {
             Error::invalid_data(format!("cannot allocate the type tree stack: {error}"))
         })?;
@@ -1452,6 +1769,7 @@ fn read_type_tree_recursive<R: Read + Seek>(
         })?;
         nodes.push(node);
         if child_count != 0 {
+            budget.charge_array_allocation::<usize>(1)?;
             remaining_children.try_reserve(1).map_err(|error| {
                 Error::invalid_data(format!("cannot grow the type tree stack: {error}"))
             })?;
@@ -1476,10 +1794,14 @@ fn read_recursive_type_tree_node<R: Read + Seek>(
     level: usize,
 ) -> Result<(TypeTreeNode, usize)> {
     charge_type_tree_nodes(1, limits, budget)?;
-    let type_name = read_metadata_string(reader, "type tree type name", limits, budget)?;
-    let field_name = read_metadata_string(reader, "type tree field name", limits, budget)?;
-    charge_type_tree_string_budget(type_name.len(), limits, budget)?;
-    charge_type_tree_string_budget(field_name.len(), limits, budget)?;
+    budget.charge_rows::<TypeTreeNode>(ObservationBudgetKind::TypeTreeNodes, 1)?;
+    let type_name = read_type_tree_metadata_string(reader, "type tree type name", limits, budget)?;
+    let field_name =
+        read_type_tree_metadata_string(reader, "type tree field name", limits, budget)?;
+    if budget.observation.is_none() {
+        charge_type_tree_string_budget(type_name.len(), limits, budget)?;
+        charge_type_tree_string_budget(field_name.len(), limits, budget)?;
+    }
     let byte_size = reader.read_i32()?;
     if version.0 == 2 {
         let _variable_count = reader.read_i32()?;
@@ -1553,6 +1875,85 @@ fn resolve_type_tree_string(
     Ok(String::from_utf8_lossy(&suffix[..length]).into_owned())
 }
 
+fn resolve_type_tree_string_for_parse(
+    buffer: &[u8],
+    value: u32,
+    limits: &SerializedParseLimits,
+    budget: &mut SerializedParseBudget,
+    maximum_string_bytes: usize,
+) -> Result<String> {
+    let (output_upper_bound, scratch_bytes) =
+        type_tree_string_allocation_bounds(buffer, value, maximum_string_bytes)?;
+    reserve_string_work(budget, limits, output_upper_bound, scratch_bytes, true)?;
+    let value = resolve_type_tree_string(buffer, value, maximum_string_bytes)?;
+    charge_materialized_metadata_string(value.len(), limits, budget)?;
+    charge_type_tree_string_budget(value.len(), limits, budget)?;
+    Ok(value)
+}
+
+fn type_tree_string_allocation_bounds(
+    buffer: &[u8],
+    value: u32,
+    maximum_string_bytes: usize,
+) -> Result<(usize, usize)> {
+    if value & 0x8000_0000 != 0 {
+        let offset = value & 0x7fff_ffff;
+        let length =
+            common_type_tree_string(offset).map_or_else(|| offset.to_string().len(), str::len);
+        return Ok((length, 0));
+    }
+    let offset = usize::try_from(value)
+        .map_err(|_| Error::invalid_data("type tree string offset does not fit in usize"))?;
+    let suffix = buffer.get(offset..).ok_or_else(|| {
+        Error::invalid_data(format!(
+            "type tree string offset {offset} exceeds {} bytes",
+            buffer.len()
+        ))
+    })?;
+    let length = suffix.iter().position(|byte| *byte == 0).ok_or_else(|| {
+        Error::invalid_data(format!(
+            "type tree string at offset {offset} is not nul-terminated"
+        ))
+    })?;
+    if length > maximum_string_bytes {
+        return Err(Error::invalid_data(format!(
+            "type tree string at offset {offset} is {length} bytes, exceeding limit {maximum_string_bytes}"
+        )));
+    }
+    let output_length = utf8_lossy_output_length(&suffix[..length])?;
+    Ok((output_length, 0))
+}
+
+fn utf8_lossy_output_length(mut bytes: &[u8]) -> Result<usize> {
+    let mut output_length = 0_usize;
+    loop {
+        match std::str::from_utf8(bytes) {
+            Ok(value) => {
+                output_length = output_length
+                    .checked_add(value.len())
+                    .ok_or_else(|| Error::invalid_data("replacement string length overflowed"))?;
+                return Ok(output_length);
+            }
+            Err(error) => {
+                output_length = output_length
+                    .checked_add(error.valid_up_to())
+                    .and_then(|length| length.checked_add('\u{fffd}'.len_utf8()))
+                    .ok_or_else(|| Error::invalid_data("replacement string length overflowed"))?;
+                let Some(invalid_length) = error.error_len() else {
+                    return Ok(output_length);
+                };
+                let consumed = error
+                    .valid_up_to()
+                    .checked_add(invalid_length)
+                    .ok_or_else(|| Error::invalid_data("replacement string offset overflowed"))?;
+                bytes = bytes.get(consumed..).ok_or_else(|| {
+                    Error::invalid_data("replacement string offset exceeds its input")
+                })?;
+            }
+        }
+    }
+}
+
 fn charge_type_tree_string_budget(
     length: usize,
     limits: &SerializedParseLimits,
@@ -1577,9 +1978,135 @@ fn read_metadata_string<R: Read + Seek>(
     limits: &SerializedParseLimits,
     budget: &mut SerializedParseBudget,
 ) -> Result<String> {
+    read_metadata_string_internal(reader, field, limits, budget, false)
+}
+
+fn read_type_tree_metadata_string<R: Read + Seek>(
+    reader: &mut EndianReader<R>,
+    field: &str,
+    limits: &SerializedParseLimits,
+    budget: &mut SerializedParseBudget,
+) -> Result<String> {
+    if budget.observation.is_some() {
+        read_metadata_string_internal(reader, field, limits, budget, true)
+    } else {
+        read_metadata_string(reader, field, limits, budget)
+    }
+}
+
+fn read_metadata_string_internal<R: Read + Seek>(
+    reader: &mut EndianReader<R>,
+    field: &str,
+    limits: &SerializedParseLimits,
+    budget: &mut SerializedParseBudget,
+    is_type_tree_string: bool,
+) -> Result<String> {
+    if budget.observation.is_some() {
+        let length = inspect_required_c_string_length(reader, limits.maximum_string_bytes, field)?;
+        let output_upper_bound = length
+            .checked_mul(3)
+            .ok_or_else(|| Error::invalid_data("serialized string bound overflowed"))?;
+        let scratch_bytes =
+            256_usize
+                .checked_add(length.checked_mul(2).ok_or_else(|| {
+                    Error::invalid_data("serialized string scratch bound overflowed")
+                })?)
+                .ok_or_else(|| Error::invalid_data("serialized string scratch bound overflowed"))?;
+        reserve_string_work(
+            budget,
+            limits,
+            output_upper_bound,
+            scratch_bytes,
+            is_type_tree_string,
+        )?;
+    }
     let value = reader.read_c_string_required(limits.maximum_string_bytes, field)?;
     charge_materialized_metadata_string(value.len(), limits, budget)?;
+    if is_type_tree_string && budget.observation.is_some() {
+        charge_type_tree_string_budget(value.len(), limits, budget)?;
+    }
     Ok(value)
+}
+
+fn inspect_required_c_string_length<R: Read + Seek>(
+    reader: &mut EndianReader<R>,
+    maximum_length: usize,
+    field: &str,
+) -> Result<usize> {
+    let start = reader.position()?;
+    let available = usize::try_from(reader.remaining()?.min(usize_as_u64(maximum_length)))
+        .map_err(|_| Error::invalid_data("available string length does not fit this platform"))?;
+    let mut length = None;
+    for index in 0..available {
+        if reader.read_u8()? == 0 {
+            length = Some(index);
+            break;
+        }
+    }
+    reader.set_position(start)?;
+    length.ok_or_else(|| {
+        Error::invalid_data(format!(
+            "{field} is not nul-terminated within {maximum_length} bytes"
+        ))
+    })
+}
+
+fn reserve_string_work(
+    budget: &mut SerializedParseBudget,
+    limits: &SerializedParseLimits,
+    output_upper_bound: usize,
+    scratch_bytes: usize,
+    is_type_tree_string: bool,
+) -> Result<()> {
+    let Some(observation) = &budget.observation else {
+        return Ok(());
+    };
+    let maximum_materialized_reservation = limits
+        .maximum_materialized_metadata_string_bytes
+        .checked_mul(3)
+        .ok_or_else(|| Error::invalid_data("materialized-string reservation limit overflowed"))?;
+    let next_materialized = budget
+        .materialized_string_reservation_bytes
+        .checked_add(output_upper_bound)
+        .ok_or_else(|| Error::invalid_data("materialized-string reservation overflowed"))?;
+    if next_materialized > maximum_materialized_reservation {
+        return Err(Error::invalid_data(
+            "serialized materialized-string reservation exceeds the per-file ceiling",
+        ));
+    }
+    budget.materialized_string_reservation_bytes = next_materialized;
+    observation.charge(
+        ObservationBudgetKind::MaterializedStringBytes,
+        usize_as_u64(output_upper_bound),
+    )?;
+
+    if is_type_tree_string {
+        let maximum_resolved_reservation = limits
+            .maximum_resolved_type_tree_string_bytes
+            .checked_mul(3)
+            .ok_or_else(|| Error::invalid_data("resolved-string reservation limit overflowed"))?;
+        let next_resolved = budget
+            .resolved_string_reservation_bytes
+            .checked_add(output_upper_bound)
+            .ok_or_else(|| Error::invalid_data("resolved-string reservation overflowed"))?;
+        if next_resolved > maximum_resolved_reservation {
+            return Err(Error::invalid_data(
+                "serialized resolved-string reservation exceeds the per-file ceiling",
+            ));
+        }
+        budget.resolved_string_reservation_bytes = next_resolved;
+        observation.charge(
+            ObservationBudgetKind::ResolvedStringBytes,
+            usize_as_u64(output_upper_bound),
+        )?;
+    }
+
+    let allocation_bytes = scratch_bytes
+        .checked_add(output_upper_bound.checked_mul(2).ok_or_else(|| {
+            Error::invalid_data("serialized string allocation estimate overflowed")
+        })?)
+        .ok_or_else(|| Error::invalid_data("serialized string allocation estimate overflowed"))?;
+    budget.charge_allocation(allocation_bytes)
 }
 
 fn charge_materialized_metadata_string(
@@ -1977,7 +2504,10 @@ fn read_aligned_string_limited<R: Read + Seek>(
 
 #[cfg(test)]
 mod tests {
-    use super::{SerializedFile, SerializedOpenOptions, SerializedParseLimits};
+    use super::{
+        ObservationBudgetKind, SerializedFile, SerializedObservationBudget,
+        SerializedObservationLimits, SerializedOpenOptions, SerializedParseLimits,
+    };
     use crate::Error;
     use crate::source::Region;
     use crate::unity_version::UnityVersion;
@@ -2089,6 +2619,123 @@ mod tests {
             ..SerializedParseLimits::default()
         };
         assert!(SerializedFile::open_with_limits(Region::from_bytes(bytes), limits).is_err());
+    }
+
+    #[test]
+    fn observation_parser_budgets_are_shared_non_refundable_and_precharged() {
+        let bytes = synthetic_v22_observation_budget_fields();
+        let mut baseline = observation_limits();
+        baseline.allocation_bytes = u64::MAX;
+        let baseline_budget = SerializedObservationBudget::new(baseline);
+        let mut remaining_objects = 2;
+        assert!(run_observation(&bytes, &baseline_budget, &mut remaining_objects).unwrap());
+
+        let categories = [
+            ObservationBudgetKind::MetadataBytes,
+            ObservationBudgetKind::Types,
+            ObservationBudgetKind::ScriptTypes,
+            ObservationBudgetKind::Externals,
+            ObservationBudgetKind::ReferenceTypes,
+            ObservationBudgetKind::TypeDependencies,
+            ObservationBudgetKind::TypeTreeNodes,
+            ObservationBudgetKind::TypeTreeStringBufferBytes,
+            ObservationBudgetKind::MaterializedStringBytes,
+            ObservationBudgetKind::ResolvedStringBytes,
+            ObservationBudgetKind::AllocationBytes,
+        ];
+        for category in categories {
+            let used = baseline_budget.used(category);
+            assert!(
+                used > 0,
+                "{} must be exercised by the fixture",
+                category.label()
+            );
+
+            let mut exact_limits = observation_limits();
+            exact_limits.allocation_bytes = u64::MAX;
+            set_observation_limit(&mut exact_limits, category, used);
+            let exact_budget = SerializedObservationBudget::new(exact_limits);
+            let mut remaining_objects = 2;
+            assert!(run_observation(&bytes, &exact_budget, &mut remaining_objects).unwrap());
+            assert_eq!(
+                exact_budget.used(category),
+                used,
+                "{} boundary",
+                category.label()
+            );
+
+            let mut short_limits = observation_limits();
+            short_limits.allocation_bytes = u64::MAX;
+            set_observation_limit(&mut short_limits, category, used - 1);
+            let short_budget = SerializedObservationBudget::new(short_limits);
+            let mut remaining_objects = 2;
+            assert!(run_observation(&bytes, &short_budget, &mut remaining_objects).is_err());
+            assert_eq!(
+                short_budget.exceeded().map(|(name, _, _)| name),
+                Some(category.label()),
+                "{} over-limit",
+                category.label()
+            );
+            assert_eq!(short_budget.used(category), used - 1);
+        }
+
+        let mut shared_limits = observation_limits();
+        shared_limits.allocation_bytes = u64::MAX;
+        shared_limits.types = 1;
+        let shared = SerializedObservationBudget::new(shared_limits);
+        let mut remaining_objects = 2;
+        assert!(run_observation(&bytes, &shared, &mut remaining_objects).unwrap());
+        assert!(run_observation(&bytes, &shared, &mut remaining_objects).is_err());
+        assert_eq!(shared.used(ObservationBudgetKind::Types), 1);
+        assert_eq!(
+            shared.exceeded().map(|(name, _, _)| name),
+            Some(ObservationBudgetKind::Types.label())
+        );
+    }
+
+    #[test]
+    fn failed_observation_parse_keeps_precharged_usage() {
+        let mut malformed = synthetic_v22_observation_budget_fields();
+        let data_offset =
+            usize::try_from(i64::from_be_bytes(malformed[32..40].try_into().unwrap())).unwrap();
+        let path_marker = 7_i64.to_le_bytes();
+        let path_position = malformed[48..data_offset]
+            .windows(path_marker.len())
+            .position(|window| window == path_marker)
+            .unwrap()
+            + 48;
+        malformed[path_position + 8..path_position + 16].copy_from_slice(&i64::MAX.to_le_bytes());
+
+        let mut limits = observation_limits();
+        limits.types = 1;
+        limits.metadata_bytes =
+            2 * u64::from(u32::from_be_bytes(malformed[20..24].try_into().unwrap()));
+        limits.allocation_bytes = u64::MAX;
+        let budget = SerializedObservationBudget::new(limits);
+        let mut remaining_objects = 2;
+        assert!(run_observation(&malformed, &budget, &mut remaining_objects).is_err());
+        assert_eq!(budget.used(ObservationBudgetKind::Types), 1);
+
+        let valid = synthetic_v22_observation_budget_fields();
+        assert!(run_observation(&valid, &budget, &mut remaining_objects).is_err());
+        assert_eq!(
+            budget.exceeded().map(|(name, _, _)| name),
+            Some(ObservationBudgetKind::Types.label()),
+            "a failed parse cannot refund its type-table reservation"
+        );
+    }
+
+    #[test]
+    fn observation_budget_does_not_change_default_serialized_loading() {
+        let bytes = synthetic_v22_observation_budget_fields();
+        let ordinary = SerializedFile::open(Region::from_bytes(bytes.clone())).unwrap();
+        let mut limits = observation_limits();
+        limits.types = 0;
+        let budget = SerializedObservationBudget::new(limits);
+        let mut remaining_objects = 1;
+        assert!(run_observation(&bytes, &budget, &mut remaining_objects).is_err());
+        assert_eq!(ordinary.objects.len(), 1);
+        assert_eq!(ordinary.types.len(), 1);
     }
 
     #[test]
@@ -2667,6 +3314,157 @@ mod tests {
     fn push_c_string(output: &mut Vec<u8>, value: &str) {
         output.extend_from_slice(value.as_bytes());
         output.push(0);
+    }
+
+    fn observation_limits() -> SerializedObservationLimits {
+        SerializedObservationLimits {
+            metadata_bytes: u64::MAX,
+            types: usize::MAX,
+            script_types: usize::MAX,
+            externals: usize::MAX,
+            reference_types: usize::MAX,
+            type_dependencies: usize::MAX,
+            type_tree_nodes: usize::MAX,
+            type_tree_string_buffer_bytes: usize::MAX,
+            materialized_string_bytes: usize::MAX,
+            resolved_string_bytes: usize::MAX,
+            allocation_bytes: u64::MAX,
+        }
+    }
+
+    fn set_observation_limit(
+        limits: &mut SerializedObservationLimits,
+        category: ObservationBudgetKind,
+        value: u64,
+    ) {
+        let count = usize::try_from(value).unwrap();
+        match category {
+            ObservationBudgetKind::MetadataBytes => limits.metadata_bytes = value,
+            ObservationBudgetKind::Types => limits.types = count,
+            ObservationBudgetKind::ScriptTypes => limits.script_types = count,
+            ObservationBudgetKind::Externals => limits.externals = count,
+            ObservationBudgetKind::ReferenceTypes => limits.reference_types = count,
+            ObservationBudgetKind::TypeDependencies => limits.type_dependencies = count,
+            ObservationBudgetKind::TypeTreeNodes => limits.type_tree_nodes = count,
+            ObservationBudgetKind::TypeTreeStringBufferBytes => {
+                limits.type_tree_string_buffer_bytes = count;
+            }
+            ObservationBudgetKind::MaterializedStringBytes => {
+                limits.materialized_string_bytes = count;
+            }
+            ObservationBudgetKind::ResolvedStringBytes => limits.resolved_string_bytes = count,
+            ObservationBudgetKind::AllocationBytes => limits.allocation_bytes = value,
+        }
+    }
+
+    fn run_observation(
+        bytes: &[u8],
+        budget: &SerializedObservationBudget,
+        remaining_objects: &mut usize,
+    ) -> crate::Result<bool> {
+        let observation = SerializedFile::open_for_observation(
+            Region::from_bytes(bytes.to_vec()),
+            SerializedOpenOptions {
+                limits: observation_parse_limits(),
+                ..SerializedOpenOptions::default()
+            },
+            remaining_objects,
+            budget.clone(),
+        )?;
+        Ok(observation.is_some())
+    }
+
+    fn observation_parse_limits() -> SerializedParseLimits {
+        SerializedParseLimits {
+            maximum_metadata_bytes: 16 * 1024 * 1024,
+            maximum_types: 100_000,
+            maximum_objects: 100_000,
+            maximum_script_types: 100_000,
+            maximum_externals: 100_000,
+            maximum_reference_types: 100_000,
+            maximum_type_tree_nodes: 200_000,
+            maximum_total_type_tree_nodes: 200_000,
+            maximum_type_tree_depth: 256,
+            maximum_string_buffer_bytes: 8 * 1024 * 1024,
+            maximum_total_string_buffer_bytes: 8 * 1024 * 1024,
+            maximum_string_bytes: 1024 * 1024,
+            maximum_materialized_metadata_string_bytes: 8 * 1024 * 1024,
+            maximum_resolved_type_tree_string_bytes: 8 * 1024 * 1024,
+            maximum_type_dependencies: 200_000,
+        }
+    }
+
+    fn synthetic_v22_observation_budget_fields() -> Vec<u8> {
+        let mut metadata = Vec::new();
+        push_c_string(&mut metadata, "2022.3.62f1");
+        push_i32_le(&mut metadata, 13);
+        metadata.push(1); // TypeTrees enabled
+
+        push_i32_le(&mut metadata, 1); // serialized types
+        push_i32_le(&mut metadata, 49);
+        metadata.push(0); // not stripped
+        metadata.extend_from_slice(&(-1_i16).to_le_bytes());
+        metadata.extend_from_slice(&[0x11; 16]); // old type hash
+        push_i32_le(&mut metadata, 1); // one type-tree node
+        let string_buffer = b"TextAsset\0m_Name\0";
+        push_i32_le(&mut metadata, i32::try_from(string_buffer.len()).unwrap());
+        metadata.extend_from_slice(&2_u16.to_le_bytes()); // type-tree node version
+        metadata.push(0); // level
+        metadata.push(0); // type flags
+        push_u32_le(&mut metadata, 0); // type name offset
+        push_u32_le(&mut metadata, 10); // field name offset
+        push_i32_le(&mut metadata, -1); // byte size
+        push_i32_le(&mut metadata, 0); // node index
+        push_i32_le(&mut metadata, 0); // meta flags
+        metadata.extend_from_slice(&0_u64.to_le_bytes()); // reference hash
+        metadata.extend_from_slice(string_buffer);
+        push_i32_le(&mut metadata, 1); // type dependencies
+        push_i32_le(&mut metadata, 0);
+
+        push_i32_le(&mut metadata, 1); // object rows
+        align_vec_with_base(&mut metadata, 48, 4);
+        push_i64_le(&mut metadata, 7);
+        push_i64_le(&mut metadata, 0); // object data relative offset
+        push_u32_le(&mut metadata, 1); // object payload bytes
+        push_i32_le(&mut metadata, 0); // type-table index
+
+        push_i32_le(&mut metadata, 1); // script types
+        push_i32_le(&mut metadata, 0); // local serialized-file index
+        align_vec_with_base(&mut metadata, 48, 4);
+        push_i64_le(&mut metadata, 7);
+
+        push_i32_le(&mut metadata, 1); // externals
+        push_c_string(&mut metadata, "prefix");
+        metadata.extend_from_slice(&[0x22; 16]);
+        push_i32_le(&mut metadata, 1);
+        push_c_string(&mut metadata, "external.assets");
+
+        push_i32_le(&mut metadata, 1); // reference types
+        push_i32_le(&mut metadata, 49);
+        metadata.push(0);
+        metadata.extend_from_slice(&(-1_i16).to_le_bytes());
+        metadata.extend_from_slice(&[0x33; 16]);
+        push_i32_le(&mut metadata, 0); // reference type tree nodes
+        push_i32_le(&mut metadata, 0); // reference type string buffer
+        push_c_string(&mut metadata, "ReferenceClass");
+        push_c_string(&mut metadata, "Namespace");
+        push_c_string(&mut metadata, "Assembly");
+        push_c_string(&mut metadata, "user-info");
+
+        let metadata_length = u32::try_from(metadata.len()).unwrap();
+        let metadata_end = 48_usize.checked_add(metadata.len()).unwrap();
+        let data_offset = metadata_end.checked_add(15).unwrap() / 16 * 16;
+        let file_size = data_offset.checked_add(1).unwrap();
+        let mut bytes = vec![0_u8; 48];
+        bytes[8..12].copy_from_slice(&22_u32.to_be_bytes());
+        bytes[16] = 0;
+        bytes[20..24].copy_from_slice(&metadata_length.to_be_bytes());
+        bytes[24..32].copy_from_slice(&i64::try_from(file_size).unwrap().to_be_bytes());
+        bytes[32..40].copy_from_slice(&i64::try_from(data_offset).unwrap().to_be_bytes());
+        bytes.extend_from_slice(&metadata);
+        bytes.resize(data_offset, 0);
+        bytes.push(0x5a);
+        bytes
     }
 
     fn synthetic_v22_text_asset(no_target: bool) -> Vec<u8> {
