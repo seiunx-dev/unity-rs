@@ -1,6 +1,6 @@
 # unity-rs 重写进度与缺口
 
-最后更新：2026-10-27（Asia/Shanghai）
+最后更新：2026-12-09（Asia/Shanghai）
 
 本文记录 Rust 重写的交付范围、当前能力、验证证据和剩余缺口。逐格式兼容矩阵与证据维护在本文，[`README.md`](README.md) 只保留简要能力概览；私有真实游戏语料的运行方式见 [`corpus/README.md`](corpus/README.md)。
 
@@ -1604,6 +1604,8 @@ Rust 缓冲；Python `bytes` 仍在 getter 边界按 CPython 所有权规则安�
 PNG、raw-RGBA OBJ、TGA FBX、三类预算及 FBX 内贴图文件名引用；napi-rs 生成
 的声明再由严格 TypeScript 消费测试调用新签名。debug 与 release addon、
 JavaScript/TypeScript 测试和 npm 包内容门禁均通过。
+
+- **Bounded runtime loader for one owned `UnityFS` v8 snapshot (2026-12-09)**: `AssetCollection::load_unityfs_v8_snapshot` (module `loader::unityfs_snapshot`, Rust-only; both API-surface audits classify it) takes owned bytes plus the caller's expected SHA-256, hashes the exact bytes it then parses, and runs the shared loader under a fail-closed `UnityFsRuntimeBudget`. The budget starts equal to `UnityFsAuditLimits::default()`, can only be lowered, and charges block lookups and decodes (repeated entry lookups included, a shared block decoded once), entry materialization, cross-file serialized parsing (the audit's shared ledger) and, before post-load indexing reads any payload, the declared bytes of every loaded object. Failures are typed (`DigestMismatch`, `UnsupportedInput`, `BudgetExceeded` classified from ledger state rather than error text, `Load`); any failure discards the whole partial load because `SkipInput` is not offered. The result is an immutable `UnityFsSnapshotLoad` whose companion rows give, per root entry ordinal, the `file_index` or resource index the real loader appended it at; the ordinary loader is called with no recorder and its output is unchanged (a test compares whole-collection output, including names and containers, with the ordinary path). The mapping proves nothing beyond position: entry paths and payload hashes are not identities (duplicate paths and identical payloads are separate rows), an ordinal is not a `file_index`, resources are not resolved to the serialized files that reference them, `AssetBundle.dependencies` and serialized externals are not interpreted, and nothing here asserts bundle, object or `AnimationClip` completeness. Nested or wrapped inputs (bundle, web file, gzip, Brotli, zip, or a non-v8 root) are refused explicitly. Evidence is 23 synthetic unit tests (reordered, duplicate-path and identical-payload entries, decode failure, exact budget boundaries per category, defaults and clamping, rejection of nested and wrapped input, equality with the ordinary loader) plus a Python regression for the API-surface classification; a mutation that recorded the ordinal as `file_index` fails two of them. The tests exercise stored and LZ4 blocks only: real-game bundles, LZ4HC blocks and LZMA blocks on this path are **Not tested**, and LZMA decoding keeps the ordinary loader's default memory limit rather than a runtime-budget field. Oodle and UnityCN-encrypted blocks fail as `Load` errors because the bounded path never receives a decoder or key.
 
 CI 在 Linux、Windows、macOS 上运行 Rust 测试，并分别验证 Python、Node、CLI 和托管差分任务。真实游戏文件仍通过私有 corpus manifest 接入，仓库不提交专有输入数据。
 
