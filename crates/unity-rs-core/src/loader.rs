@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
@@ -31,6 +32,10 @@ use crate::unity_cn::UnityCnKey;
 use crate::unity_version::UnityVersion;
 use crate::web_file::{WebFile, WebParseLimits};
 use crate::{Error, Result};
+
+pub mod unityfs_snapshot;
+
+use unityfs_snapshot::BoundedLoadState;
 
 /// Default maximum UTF-8 byte length of one root label or discovered nested path.
 pub const DEFAULT_MAXIMUM_LOAD_PATH_BYTES: usize = 1024 * 1024;
@@ -142,6 +147,10 @@ struct RootLoadSettings<'a> {
     unity_cn_key: Option<UnityCnKey>,
     failure_policy: LoadFailurePolicy,
     strict_unity_versions: bool,
+    /// Present only for the opt-in bounded `UnityFS` snapshot load. Every
+    /// ordinary `load*` entry point leaves this `None`, which keeps their
+    /// behavior and budgets exactly as they were.
+    bounded: Option<&'a RefCell<BoundedLoadState>>,
 }
 
 #[derive(Clone, Default)]
@@ -450,6 +459,7 @@ fn enqueue_wrapped_input(
         region,
         depth: input.depth + 1,
         unity_version_hint: input.unity_version_hint,
+        entry_ordinal: None,
     });
     Ok(())
 }
@@ -461,6 +471,7 @@ fn enqueue_nested_input(
     region: Region,
     charge_region: bool,
     unity_version_hint: Option<UnityVersion>,
+    entry_ordinal: Option<usize>,
     limits: &AssetLoadLimits,
     pending: &mut VecDeque<PendingInput>,
     budget: &mut AssetLoadBudget,
@@ -473,6 +484,7 @@ fn enqueue_nested_input(
         region,
         depth: input.depth + 1,
         unity_version_hint,
+        entry_ordinal,
     });
     Ok(())
 }
@@ -590,6 +602,7 @@ impl AssetCollection {
                 unity_cn_key,
                 failure_policy,
                 strict_unity_versions,
+                bounded: None,
             },
             &mut budget,
         )?;
@@ -619,6 +632,7 @@ impl AssetCollection {
             unity_cn_key,
             failure_policy,
             strict_unity_versions,
+            bounded: None,
         };
         let mut collection = Self::default();
         let mut budget = AssetLoadBudget::default();
@@ -692,6 +706,7 @@ impl AssetCollection {
             unity_cn_key,
             failure_policy,
             strict_unity_versions,
+            bounded: None,
         };
         let mut collection = Self::default();
         for (label, region) in inputs {
@@ -717,6 +732,7 @@ impl AssetCollection {
             region,
             depth: 0,
             unity_version_hint: None,
+            entry_ordinal: None,
         });
 
         while let Some(input) = pending.pop_front() {
@@ -742,12 +758,11 @@ impl AssetCollection {
         pending: &mut VecDeque<PendingInput>,
         budget: &mut AssetLoadBudget,
     ) -> Result<()> {
+        if let Some(bounded) = settings.bounded {
+            bounded.borrow_mut().check_input_shape(&input, detection)?;
+        }
         match detection.file_type {
-            FileType::AssetsFile => self.load_serialized_input(
-                input,
-                settings.unity_version_override,
-                settings.strict_unity_versions,
-            ),
+            FileType::AssetsFile => self.load_serialized_input(input, settings),
             FileType::BundleFile => {
                 Self::load_bundle_input(&input, detection.data_offset, settings, pending, budget)
             }
@@ -761,32 +776,43 @@ impl AssetCollection {
                 enqueue_wrapped_input(input, region, settings.limits, pending, budget)
             }
             FileType::ZipFile => Self::load_zip_input(&input, settings.limits, pending, budget),
-            FileType::ResourceFile => self.load_resource_input(input),
+            FileType::ResourceFile => self.load_resource_input(input, settings),
         }
     }
 
     fn load_serialized_input(
         &mut self,
         input: PendingInput,
-        unity_version_override: Option<&UnityVersion>,
-        strict_unity_versions: bool,
+        settings: &RootLoadSettings<'_>,
     ) -> Result<()> {
         self.serialized_files.try_reserve(1).map_err(|error| {
             Error::invalid_data(format!("cannot grow loaded serialized-file table: {error}"))
         })?;
-        let file = SerializedFile::open_with_options(
-            input.region,
-            SerializedOpenOptions {
-                unity_version_override: unity_version_override.cloned(),
-                bundle_version_hint: input.unity_version_hint,
-                strict_unity_versions,
-                ..SerializedOpenOptions::default()
-            },
-        )?;
+        let options = SerializedOpenOptions {
+            unity_version_override: settings.unity_version_override.cloned(),
+            bundle_version_hint: input.unity_version_hint,
+            strict_unity_versions: settings.strict_unity_versions,
+            ..SerializedOpenOptions::default()
+        };
+        let file = match settings.bounded {
+            Some(bounded) => bounded
+                .borrow_mut()
+                .open_serialized_file(input.region, options)?,
+            None => SerializedFile::open_with_options(input.region, options)?,
+        };
+        // The one append: this index is the runtime `file_index` every later
+        // object identity refers to. It is a position in `serialized_files`,
+        // not the UnityFS entry ordinal.
+        let file_index = self.serialized_files.len();
         self.serialized_files.push(LoadedSerializedFile {
             path: input.path.into_string(),
             file,
         });
+        if let Some(bounded) = settings.bounded {
+            bounded
+                .borrow_mut()
+                .record_serialized_file(input.entry_ordinal, file_index)?;
+        }
         Ok(())
     }
 
@@ -803,7 +829,10 @@ impl AssetCollection {
             .checked_sub(data_offset)
             .ok_or_else(|| Error::invalid_data("bundle offset exceeds its input"))?;
         let bundle_region = input.region.subregion(data_offset, length)?;
-        let bundle_limits = bundle_parse_limits(settings.limits);
+        let bundle_limits = match settings.bounded {
+            Some(bounded) => bounded.borrow().bundle_limits(),
+            None => bundle_parse_limits(settings.limits),
+        };
         let common =
             BundleHeader::read(&mut EndianReader::new(bundle_region.cursor(), Endian::Big))?;
         match common.signature.as_str() {
@@ -860,16 +889,26 @@ impl AssetCollection {
         let version_hint = (!bundle.header.common.unity_revision.is_stripped())
             .then(|| bundle.header.common.unity_revision.clone());
         charge_pending_inputs(pending, bundle.entries.len(), budget, settings.limits)?;
+        if let Some(bounded) = settings.bounded {
+            bounded.borrow_mut().begin_bundle(&bundle)?;
+        }
         let mut block_cache = crate::bundle::BlockDecodeCache::new();
         for index in 0..bundle.entries.len() {
             let entry = &bundle.entries[index];
-            let region = Region::from_vec(bundle.read_entry_with_cache(index, &mut block_cache)?);
+            let bytes = match settings.bounded {
+                Some(bounded) => bounded.borrow_mut().read_entry(&bundle, index)?,
+                None => bundle.read_entry_with_cache(index, &mut block_cache)?,
+            };
+            let region = Region::from_vec(bytes);
             enqueue_nested_input(
                 input,
                 &entry.path,
                 region,
                 true,
                 version_hint.clone(),
+                // The real enqueue: the root entry-table ordinal travels with
+                // the pending input until it is appended to a table.
+                settings.bounded.map(|_| index),
                 settings.limits,
                 pending,
                 budget,
@@ -898,6 +937,7 @@ impl AssetCollection {
                 Region::from_vec(bundle.read_entry(index)?),
                 true,
                 version_hint.clone(),
+                None,
                 limits,
                 pending,
                 budget,
@@ -930,6 +970,7 @@ impl AssetCollection {
                 web.entry_region(index)?,
                 false,
                 input.unity_version_hint.clone(),
+                None,
                 limits,
                 pending,
                 budget,
@@ -960,6 +1001,7 @@ impl AssetCollection {
                 archive.read_entry(index)?,
                 true,
                 input.unity_version_hint.clone(),
+                None,
                 limits,
                 pending,
                 budget,
@@ -968,14 +1010,24 @@ impl AssetCollection {
         Ok(())
     }
 
-    fn load_resource_input(&mut self, input: PendingInput) -> Result<()> {
+    fn load_resource_input(
+        &mut self,
+        input: PendingInput,
+        settings: &RootLoadSettings<'_>,
+    ) -> Result<()> {
         self.resources.try_reserve(1).map_err(|error| {
             Error::invalid_data(format!("cannot grow loaded resource table: {error}"))
         })?;
+        let resource_index = self.resources.len();
         self.resources.push(LoadedResource {
             path: input.path.into_string(),
             region: input.region,
         });
+        if let Some(bounded) = settings.bounded {
+            bounded
+                .borrow_mut()
+                .record_resource(input.entry_ordinal, resource_index)?;
+        }
         Ok(())
     }
 
@@ -2308,6 +2360,9 @@ struct PendingInput {
     region: Region,
     depth: usize,
     unity_version_hint: Option<crate::unity_version::UnityVersion>,
+    /// Position in the root `UnityFS` entry table this input was enqueued
+    /// from. Set only by the opt-in bounded snapshot load; `None` otherwise.
+    entry_ordinal: Option<usize>,
 }
 
 fn charge_pending_inputs(
@@ -3113,6 +3168,7 @@ mod tests {
             region: Region::from_bytes(b"root".to_vec()),
             depth: 0,
             unity_version_hint: None,
+            entry_ordinal: None,
         });
         charge_pending_inputs(&mut pending, 2, &mut budget, &limits).unwrap();
         assert_eq!(budget.discovered_files, 3);
@@ -4479,7 +4535,7 @@ mod tests {
         bytes
     }
 
-    fn asset_bundle_object() -> Vec<u8> {
+    pub(super) fn asset_bundle_object() -> Vec<u8> {
         let mut object = Vec::new();
         push_aligned_string(&mut object, "root");
         push_i32(&mut object, 2);
@@ -4504,7 +4560,7 @@ mod tests {
         object
     }
 
-    fn resource_manager_object() -> Vec<u8> {
+    pub(super) fn resource_manager_object() -> Vec<u8> {
         let mut object = Vec::new();
         push_i32(&mut object, 2);
         push_aligned_string(&mut object, "resource/local");
@@ -4514,7 +4570,7 @@ mod tests {
         object
     }
 
-    fn synthetic_v22_file(
+    pub(super) fn synthetic_v22_file(
         unity_version: &str,
         objects: &[(i32, i64, Vec<u8>)],
         externals: &[&str],
@@ -4584,16 +4640,16 @@ mod tests {
         bytes
     }
 
-    fn push_i32(output: &mut Vec<u8>, value: i32) {
+    pub(super) fn push_i32(output: &mut Vec<u8>, value: i32) {
         output.extend_from_slice(&value.to_le_bytes());
     }
 
-    fn push_pptr(output: &mut Vec<u8>, file_id: i32, path_id: i64) {
+    pub(super) fn push_pptr(output: &mut Vec<u8>, file_id: i32, path_id: i64) {
         push_i32(output, file_id);
         output.extend_from_slice(&path_id.to_le_bytes());
     }
 
-    fn push_aligned_string(output: &mut Vec<u8>, value: &str) {
+    pub(super) fn push_aligned_string(output: &mut Vec<u8>, value: &str) {
         push_i32(output, i32::try_from(value.len()).unwrap());
         output.extend_from_slice(value.as_bytes());
         while !output.len().is_multiple_of(4) {
@@ -4629,7 +4685,7 @@ mod tests {
         (4 + value.len()).div_ceil(4) * 4
     }
 
-    fn align_with_base(output: &mut Vec<u8>, base: usize, alignment: usize) {
+    pub(super) fn align_with_base(output: &mut Vec<u8>, base: usize, alignment: usize) {
         while !(base + output.len()).is_multiple_of(alignment) {
             output.push(0);
         }

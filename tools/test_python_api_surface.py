@@ -267,6 +267,38 @@ class PythonApiSurfaceAuditTests(unittest.TestCase):
         ):
             check_python_api_surface.validate_core_mapping(core, altered)
 
+    def test_snapshot_loader_api_must_be_classified_rust_only(self) -> None:
+        source = check_python_api_surface.CORE_SNAPSHOT_SOURCE.read_text(encoding="utf-8")
+        loader = check_python_api_surface.CORE_LOADER_SOURCE.read_text(encoding="utf-8")
+        lib = check_python_api_surface.CORE_LIB_SOURCE.read_text(encoding="utf-8")
+        table = check_python_api_surface.CORE_SNAPSHOT_RUST_ONLY_DISPOSITION
+        self.assertEqual(
+            check_python_api_surface.validate_snapshot_api_disposition(
+                source, loader, lib, table
+            ),
+            len(table),
+        )
+        altered = source.replace(
+            "pub struct UnityFsRuntimeUsage {",
+            "pub struct UnityFsRuntimeUsage {}\n\npub struct NewlyPublicSnapshotType {",
+            1,
+        )
+        self.assertNotEqual(altered, source)
+        with self.assertRaisesRegex(
+            check_python_api_surface.AuditError,
+            r"unclassified: \['NewlyPublicSnapshotType'\]",
+        ):
+            check_python_api_surface.validate_snapshot_api_disposition(
+                altered, loader, lib, table
+            )
+        stale = {**table, "unityfs_snapshot::RemovedType": "Rust-only stale row"}
+        with self.assertRaisesRegex(
+            check_python_api_surface.AuditError, r"stale: \['RemovedType'\]"
+        ):
+            check_python_api_surface.validate_snapshot_api_disposition(
+                source, loader, lib, stale
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

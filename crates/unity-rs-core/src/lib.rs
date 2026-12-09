@@ -54,6 +54,7 @@ pub mod scene_hierarchy;
 pub mod scene_textures;
 pub mod serialized;
 pub mod serialized_file;
+mod sha256;
 pub mod shader;
 pub mod simple_assets;
 pub mod source;

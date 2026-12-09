@@ -11,6 +11,7 @@ by an ordinary caller.
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,7 +20,9 @@ CONSUMER = ROOT / "crates/unity-rs-python/tests/typecheck_api.py"
 CORE_STUDIO = ROOT / "crates/unity-rs-core/src/studio.rs"
 CORE_AUDIT_SOURCE = ROOT / "crates/unity-rs-core/src/unityfs_audit.rs"
 CORE_BUNDLE_SOURCE = ROOT / "crates/unity-rs-core/src/bundle.rs"
+CORE_SNAPSHOT_SOURCE = ROOT / "crates/unity-rs-core/src/loader/unityfs_snapshot.rs"
 CORE_LIB_SOURCE = ROOT / "crates/unity-rs-core/src/lib.rs"
+CORE_LOADER_SOURCE = ROOT / "crates/unity-rs-core/src/loader.rs"
 PYTHON_BINDING = ROOT / "crates/unity-rs-python/src/lib.rs"
 
 PY_READ_RESOURCE = "UnityRs.read_resource"
@@ -178,6 +181,42 @@ CORE_AUDIT_RUST_ONLY_DISPOSITION = {
 }
 CORE_AUDIT_BUNDLE_RUST_ONLY_DISPOSITION = {
     "bundle::BlocksInfoObservation": "Rust-only exact known-field consumption observation",
+}
+
+# The bounded owned-snapshot loader is a Rust-only Core entry point. Its
+# companion mapping describes one immutable collection by position and
+# explicitly does not prove resource, external, or AnimationClip coverage, so
+# binding it before an application schema and evidence rules are reviewed would
+# invite callers to read the mapping as completeness. Method names are listed
+# bare because the audit scans declarations, not their owning impl blocks.
+CORE_SNAPSHOT_RUST_ONLY_DISPOSITION = {
+    "unityfs_snapshot::UnityFsRuntimeBudget": (
+        "Rust-only fail-closed runtime budget; defaults equal the audit limits"
+    ),
+    "unityfs_snapshot::UnityFsRuntimeOptions": "Rust-only bounded snapshot load options",
+    "unityfs_snapshot::UnityFsBudgetCategory": "Rust-only exhausted-budget classification",
+    "unityfs_snapshot::UnityFsUnsupportedInput": (
+        "Rust-only explicit refusal of nested, wrapped and non-v8 inputs"
+    ),
+    "unityfs_snapshot::UnityFsSnapshotError": "Rust-only typed snapshot load failure",
+    "unityfs_snapshot::UnityFsEntryDisposition": (
+        "Rust-only position the real loader gave one root entry"
+    ),
+    "unityfs_snapshot::UnityFsLoadedEntry": "Rust-only root entry ordinal to table position row",
+    "unityfs_snapshot::UnityFsRuntimeUsage": "Rust-only budget consumption for calibration",
+    "unityfs_snapshot::UnityFsSnapshotLoad": (
+        "Rust-only immutable collection plus companion mapping with no completeness claim"
+    ),
+    "unityfs_snapshot::load_unityfs_v8_snapshot": (
+        "AssetCollection constructor for one owned snapshot; intentionally not wired to Python"
+    ),
+    "unityfs_snapshot::collection": "UnityFsSnapshotLoad accessor to the shared collection",
+    "unityfs_snapshot::entries": "UnityFsSnapshotLoad accessor to the entry mapping",
+    "unityfs_snapshot::file_index_for_entry": "UnityFsSnapshotLoad ordinal to file_index lookup",
+    "unityfs_snapshot::entry_ordinal_for_file": "UnityFsSnapshotLoad file_index to ordinal lookup",
+    "unityfs_snapshot::snapshot_sha256": "UnityFsSnapshotLoad verified digest accessor",
+    "unityfs_snapshot::snapshot_bytes": "UnityFsSnapshotLoad owned snapshot size accessor",
+    "unityfs_snapshot::usage": "UnityFsSnapshotLoad budget consumption accessor",
 }
 
 CORE_IMPL_RANGES = (
@@ -584,6 +623,42 @@ def validate_audit_api_disposition(
     return len(all_dispositions)
 
 
+_SNAPSHOT_DECLARATION = re.compile(
+    r"^\s*pub\s+(?:const\s+)?(?:fn|struct|enum)\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+
+
+def validate_snapshot_api_disposition(
+    snapshot_source: str,
+    loader_source: str,
+    lib_source: str,
+    disposition: dict[str, str],
+) -> int:
+    """Keep the bounded snapshot loader explicitly Rust-only on both bindings."""
+    if "pub mod loader;" not in lib_source:
+        raise AuditError("Core does not export the loader module")
+    if "pub mod unityfs_snapshot;" not in loader_source:
+        raise AuditError("Core loader does not export the bounded UnityFS snapshot module")
+    declared = {
+        match.group(1)
+        for line in snapshot_source.split("#[cfg(test)]", 1)[0].splitlines()
+        if (match := _SNAPSHOT_DECLARATION.match(line))
+    }
+    expected = {
+        key.split("::", 1)[1]
+        for key in disposition
+        if key.startswith("unityfs_snapshot::")
+    }
+    if expected != declared or len(expected) != len(disposition):
+        raise AuditError(
+            "UnityFS snapshot API disposition differs from public Core declarations "
+            f"(unclassified: {sorted(declared - expected)}; stale: {sorted(expected - declared)})"
+        )
+    if any(not reason.strip() for reason in disposition.values()):
+        raise AuditError("Core snapshot API dispositions require concrete Rust-only reasons")
+    return len(disposition)
+
+
 def consumed_members(source: str) -> tuple[set[str], set[str]]:
     tree = ast.parse(source, feature_version=(3, 9))
     consumer = next(
@@ -675,6 +750,12 @@ def main() -> None:
             CORE_AUDIT_RUST_ONLY_DISPOSITION,
             CORE_AUDIT_BUNDLE_RUST_ONLY_DISPOSITION,
         )
+        snapshot_apis = validate_snapshot_api_disposition(
+            CORE_SNAPSHOT_SOURCE.read_text(encoding="utf-8"),
+            CORE_LOADER_SOURCE.read_text(encoding="utf-8"),
+            CORE_LIB_SOURCE.read_text(encoding="utf-8"),
+            CORE_SNAPSHOT_RUST_ONLY_DISPOSITION,
+        )
         validate_texture_gil_boundary(PYTHON_BINDING.read_text(encoding="utf-8"))
         validate_sprite_atlas_gil_boundary(
             PYTHON_BINDING.read_text(encoding="utf-8")
@@ -694,7 +775,8 @@ def main() -> None:
         "Python API surface audit passed "
         f"({methods} methods, {properties} properties; "
         f"{core_methods} Core methods classified, {rust_only} Rust-only; "
-        f"{audit_apis} evidence-only Core audit APIs intentionally Rust-only; "
+        f"{audit_apis} evidence-only Core audit APIs and "
+        f"{snapshot_apis} bounded snapshot-loader APIs intentionally Rust-only; "
         "texture rows, SpriteAtlas tables, binary payloads, Cubism JSON and "
         "result tables detached)"
     )

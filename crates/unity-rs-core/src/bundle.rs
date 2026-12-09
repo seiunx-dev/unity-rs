@@ -229,8 +229,9 @@ pub struct BlocksInfoObservation {
     pub remainder_is_all_zero: bool,
 }
 
-/// Shared work budget used only by the opt-in `UnityFS` coverage observer.
-/// Legacy entry reads deliberately do not use or mutate this budget.
+/// Shared work budget used only by the opt-in `UnityFS` coverage observer and
+/// the opt-in bounded runtime snapshot loader. Ordinary entry reads
+/// deliberately do not use or mutate this budget.
 #[derive(Debug)]
 pub(crate) struct AuditBlockBudget {
     compressed_bytes: u64,
@@ -279,8 +280,8 @@ impl AuditBlockBudget {
         self.charge_block_attempt(bytes, bytes)
     }
 
-    #[cfg(test)]
-    const fn remaining(&self) -> (u64, u64, usize, usize) {
+    /// Unspent `(compressed bytes, uncompressed bytes, attempts, checks)`.
+    pub(crate) const fn remaining(&self) -> (u64, u64, usize, usize) {
         (
             self.compressed_bytes,
             self.uncompressed_bytes,

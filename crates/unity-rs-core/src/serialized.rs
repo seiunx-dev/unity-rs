@@ -376,9 +376,20 @@ impl SerializedObservationBudget {
         Some((kind.label(), state.used[index], state.limits[index]))
     }
 
-    #[cfg(test)]
     fn used(&self, kind: ObservationBudgetKind) -> u64 {
         self.state.borrow().used[kind as usize]
+    }
+
+    /// Serialized metadata bytes charged so far, including bytes spent by
+    /// failed parses. Reported by the opt-in bounded runtime loader.
+    pub(crate) fn metadata_bytes_used(&self) -> u64 {
+        self.used(ObservationBudgetKind::MetadataBytes)
+    }
+
+    /// Conservative parser-allocation bytes charged so far (a logical
+    /// estimate, not RSS).
+    pub(crate) fn allocation_bytes_used(&self) -> u64 {
+        self.used(ObservationBudgetKind::AllocationBytes)
     }
 }
 
@@ -976,6 +987,30 @@ impl SerializedFile {
             Some(remaining_objects),
             Some(observation_budget),
         )
+    }
+
+    /// Opens one serialized file for the opt-in bounded runtime loader.
+    ///
+    /// Unlike [`Self::open_for_observation`], duplicate Path IDs are rejected
+    /// exactly as [`Self::open_with_options`] rejects them, so a file this
+    /// accepts is a file the default loader would also accept. The shared
+    /// budget is charged before each bounded read and is never refunded.
+    /// `Ok(None)` means the shared object-table budget or the per-file object
+    /// ceiling was exhausted; the caller must fail closed.
+    pub(crate) fn open_with_shared_budget(
+        region: Region,
+        options: SerializedOpenOptions,
+        remaining_objects: &mut usize,
+        observation_budget: SerializedObservationBudget,
+    ) -> Result<Option<Self>> {
+        Self::open_with_options_internal(
+            region,
+            options,
+            true,
+            Some(remaining_objects),
+            Some(observation_budget),
+        )
+        .map(|observation| observation.map(|observation| observation.file))
     }
 
     // Keeping the header, metadata cursor, and object table in one linear
