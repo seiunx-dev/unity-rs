@@ -888,7 +888,10 @@ fn inspect_v22_entry(
     match SerializedFile::open_for_observation(
         entry_region,
         SerializedOpenOptions {
-            limits: serialized_limits(limits),
+            limits: observation_serialized_limits(
+                limits.maximum_metadata_bytes,
+                limits.maximum_objects_per_entry,
+            ),
             ..SerializedOpenOptions::default()
         },
         &mut state.remaining_objects,
@@ -1075,14 +1078,20 @@ fn record_serialized_header_findings(
     Ok(())
 }
 
-fn serialized_limits(audit: UnityFsAuditLimits) -> SerializedParseLimits {
+/// Per-file parser ceilings used whenever a serialized file is opened under a
+/// shared [`SerializedObservationBudget`]. The opt-in bounded runtime loader
+/// shares these with the audit so both read a file under the same rules.
+pub(crate) fn observation_serialized_limits(
+    maximum_metadata_bytes: u64,
+    maximum_objects_per_entry: usize,
+) -> SerializedParseLimits {
     // Per-entry ceilings remain explicit here. Cumulative ceilings (metadata
     // bytes, row categories, string reservations, and estimated allocations)
     // are precharged by SerializedObservationBudget across the whole audit.
     SerializedParseLimits {
-        maximum_metadata_bytes: audit.maximum_metadata_bytes,
+        maximum_metadata_bytes,
         maximum_types: 100_000,
-        maximum_objects: audit.maximum_objects_per_entry,
+        maximum_objects: maximum_objects_per_entry,
         maximum_script_types: 100_000,
         maximum_externals: 100_000,
         maximum_reference_types: 100_000,
@@ -1558,7 +1567,7 @@ fn reserved_vec<T>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         AuditReasonCode, UnityFsAuditLimits, UnityFsAuditReport, audit_unityfs_v8_snapshot,
         push_error_finding,
@@ -1572,9 +1581,9 @@ mod tests {
     use crate::{Error, Result};
     use std::io::Cursor;
 
-    const TYPE_CLASS_ID: i32 = 49;
+    pub(crate) const TYPE_CLASS_ID: i32 = 49;
 
-    fn serialized_v22(
+    pub(crate) fn serialized_v22(
         path_ids: &[i64],
         object_ranges: &[(i64, u32)],
         metadata_tail: &[u8],
@@ -1582,7 +1591,7 @@ mod tests {
         serialized_v22_with_payload_length(path_ids, object_ranges, metadata_tail, None)
     }
 
-    fn serialized_v22_with_payload_length(
+    pub(crate) fn serialized_v22_with_payload_length(
         path_ids: &[i64],
         object_ranges: &[(i64, u32)],
         metadata_tail: &[u8],
@@ -1655,11 +1664,14 @@ mod tests {
         bytes
     }
 
-    fn unityfs_v8(serialized_file: &[u8], blocks_info_tail: &[u8]) -> Vec<u8> {
+    pub(crate) fn unityfs_v8(serialized_file: &[u8], blocks_info_tail: &[u8]) -> Vec<u8> {
         unityfs_v8_entries(&[("assets/data.assets", serialized_file)], blocks_info_tail)
     }
 
-    fn unityfs_v8_entries(entries: &[(&str, &[u8])], blocks_info_tail: &[u8]) -> Vec<u8> {
+    pub(crate) fn unityfs_v8_entries(
+        entries: &[(&str, &[u8])],
+        blocks_info_tail: &[u8],
+    ) -> Vec<u8> {
         let mut data = Vec::new();
         let mut directory = Vec::new();
         for (path, entry_bytes) in entries {
@@ -1701,7 +1713,7 @@ mod tests {
         bytes
     }
 
-    fn unityfs_v8_lz4_block(
+    pub(crate) fn unityfs_v8_lz4_block(
         uncompressed_size: u32,
         compressed_data: &[u8],
         entries: &[(&str, u64, u64)],
