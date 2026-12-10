@@ -324,13 +324,15 @@ class PythonApiSurfaceAuditTests(unittest.TestCase):
                 altered, loader, lib, table
             )
 
-    def test_audit_declaration_scan_includes_const_functions(self) -> None:
+    def test_audit_declaration_scan_includes_const_functions_and_unit_structs(self) -> None:
         audit = check_python_api_surface.CORE_AUDIT_SOURCE.read_text(encoding="utf-8")
         bundle = check_python_api_surface.CORE_BUNDLE_SOURCE.read_text(encoding="utf-8")
         lib = check_python_api_surface.CORE_LIB_SOURCE.read_text(encoding="utf-8")
         for declaration in (
             "pub fn newly_public() -> bool {\n    true\n}\n",
             "pub const fn newly_public() -> bool {\n    true\n}\n",
+            "pub struct newly_public;\n",
+            "pub struct newly_public {}\n",
         ):
             with self.subTest(declaration=declaration):
                 with self.assertRaisesRegex(

@@ -52,6 +52,7 @@ use crate::serialized::{
 use crate::sha256::sha256;
 use crate::source::Region;
 use crate::unity_cn::ARCHIVE_ENCRYPTED_FLAG;
+use crate::unity_version::UnityVersion;
 use crate::unityfs_audit::{UnityFsAuditLimits, observation_serialized_limits};
 use crate::{Error, Result};
 
@@ -137,6 +138,11 @@ pub struct UnityFsRuntimeBudget {
     /// Maximum logical bytes retained by the object-metadata index. Defaults
     /// to the audit's 256 MiB parser-allocation ceiling.
     pub maximum_post_load_index_bytes: usize,
+    /// Maximum `SpriteAtlas` index entries, one per readable atlas plus one
+    /// per resolved packed-Sprite assignment. Independent of the object-row
+    /// limits, because one Sprite packed by several atlases needs an entry
+    /// per atlas. Defaults to the ordinary loader's 10,000,000.
+    pub maximum_post_load_sprite_atlas_entries: usize,
 }
 
 impl Default for UnityFsRuntimeBudget {
@@ -173,6 +179,8 @@ impl Default for UnityFsRuntimeBudget {
             maximum_post_load_name_assignments: 1_000_000,
             maximum_post_load_name_bytes: audit.maximum_total_materialized_string_bytes,
             maximum_post_load_index_bytes: 256 * 1024 * 1024,
+            maximum_post_load_sprite_atlas_entries: AssetLoadLimits::default()
+                .maximum_sprite_atlas_index_entries,
         }
     }
 }
@@ -259,6 +267,9 @@ impl UnityFsRuntimeBudget {
             maximum_post_load_index_bytes: self
                 .maximum_post_load_index_bytes
                 .min(ceiling.maximum_post_load_index_bytes),
+            maximum_post_load_sprite_atlas_entries: self
+                .maximum_post_load_sprite_atlas_entries
+                .min(ceiling.maximum_post_load_sprite_atlas_entries),
         }
     }
 
@@ -286,7 +297,7 @@ impl UnityFsRuntimeBudget {
                 .maximum_entries
                 .saturating_add(self.maximum_total_objects),
             maximum_resource_index_entries: self.maximum_entries.saturating_mul(2),
-            maximum_sprite_atlas_index_entries: self.maximum_total_objects,
+            maximum_sprite_atlas_index_entries: self.maximum_post_load_sprite_atlas_entries,
             ..AssetLoadLimits::default()
         }
     }
@@ -310,11 +321,16 @@ impl UnityFsRuntimeBudget {
 
 /// How one snapshot load is performed. There is deliberately no failure
 /// policy, Oodle decoder or `UnityCN` key: every failure aborts the load, and
-/// blocks that need a caller-supplied decoder fail as parse errors.
-#[derive(Debug, Clone, Copy, Default)]
+/// blocks that need a caller-supplied decoder are refused.
+#[derive(Debug, Clone, Default)]
 pub struct UnityFsRuntimeOptions {
     /// Work budget; each field is clamped to its default.
     pub budget: UnityFsRuntimeBudget,
+    /// Unity version used where a serialized file's own version is stripped,
+    /// exactly as `AssetLoadOptions::unity_version_override` is used by the
+    /// ordinary loader. Caller-supplied data; `None` keeps the file's own
+    /// version or the bundle revision.
+    pub unity_version_override: Option<UnityVersion>,
     /// Reject classes whose standard-Unity version is above the verified
     /// ceiling instead of attempting the newest known layout.
     pub strict_unity_versions: bool,
@@ -354,6 +370,13 @@ pub enum UnityFsUnsupportedInput {
     WrappedOrEmbeddedRoot { file_type: FileType },
     /// An entry is itself a container (bundle, web file, gzip, Brotli or
     /// zip). Nested inputs have no proven budget or rollback semantics yet.
+    ///
+    /// "Container" means what the loader's file detection would open as one:
+    /// a signature at offset zero, or an embedded `UnityFS` header within the
+    /// detection window (for v8 too, which ordinary detection does not
+    /// recognize there). Bytes past that window are never interpreted as a
+    /// container by any loader path; they stay opaque resource or object
+    /// payload, so they are not refused.
     NestedContainer {
         entry_ordinal: Option<usize>,
         file_type: FileType,
@@ -525,6 +548,8 @@ pub struct UnityFsRuntimeUsage {
 pub struct UnityFsSnapshotLoad {
     collection: AssetCollection,
     entries: Vec<UnityFsLoadedEntry>,
+    /// Root entry ordinal per serialized `file_index`.
+    ordinals_by_file: Vec<Option<usize>>,
     snapshot_sha256: [u8; 32],
     snapshot_bytes: u64,
     usage: UnityFsRuntimeUsage,
@@ -557,16 +582,7 @@ impl UnityFsSnapshotLoad {
     /// The root entry ordinal that produced serialized file `file_index`.
     #[must_use]
     pub fn entry_ordinal_for_file(&self, file_index: usize) -> Option<usize> {
-        self.entries
-            .iter()
-            .find_map(|entry| match entry.disposition {
-                UnityFsEntryDisposition::SerializedFile { file_index: found }
-                    if found == file_index =>
-                {
-                    Some(entry.entry_ordinal)
-                }
-                _ => None,
-            })
+        self.ordinals_by_file.get(file_index).copied().flatten()
     }
 
     /// SHA-256 of the exact owned bytes that were parsed. It equals the
@@ -705,6 +721,7 @@ impl BoundedLoadState {
                 "bounded UnityFS load saw more than one root entry table",
             ));
         }
+        check_blocks_info_suffix(bundle)?;
         check_storage_blocks(bundle)?;
         let uncompressed_bytes = bundle.blocks.last().map_or(Ok(0_u64), |block| {
             block
@@ -910,6 +927,36 @@ impl BoundedLoadState {
         }
     }
 
+    /// Builds the reverse lookup from serialized `file_index` to root entry
+    /// ordinal. Resources take no slot; an index never assigned stays empty.
+    fn ordinals_by_file(
+        entries: &[UnityFsLoadedEntry],
+        serialized_files: usize,
+    ) -> Result<Vec<Option<usize>>> {
+        let mut ordinals = Vec::new();
+        ordinals
+            .try_reserve_exact(serialized_files)
+            .map_err(|error| {
+                Error::invalid_data(format!("cannot allocate UnityFS file mapping: {error}"))
+            })?;
+        ordinals.resize(serialized_files, None);
+        for entry in entries {
+            if let UnityFsEntryDisposition::SerializedFile { file_index } = entry.disposition {
+                let slot = ordinals.get_mut(file_index).ok_or_else(|| {
+                    Error::invalid_data(format!(
+                        "bounded UnityFS load mapped an entry to missing file {file_index}"
+                    ))
+                })?;
+                if slot.replace(entry.entry_ordinal).is_some() {
+                    return Err(Error::invalid_data(format!(
+                        "bounded UnityFS load mapped two entries to file {file_index}"
+                    )));
+                }
+            }
+        }
+        Ok(ordinals)
+    }
+
     /// Requires every root entry to have been placed exactly once.
     fn finish(&self) -> Result<Vec<UnityFsLoadedEntry>> {
         let mut entries = Vec::new();
@@ -935,7 +982,8 @@ impl BoundedLoadState {
 }
 
 /// Whether the detection window of `region` holds an embedded, well-formed
-/// `UnityFS` v8 header after byte zero.
+/// `UnityFS` v8 header after byte zero. The window is the same one in which
+/// ordinary detection recognizes embedded v6 and v7 bundles.
 fn hides_embedded_v8_bundle(region: &Region) -> Result<bool> {
     let window = u64::try_from(HEADER_SCAN_LENGTH)
         .map_err(|_| Error::invalid_data("detection window does not fit in u64"))?;
@@ -944,6 +992,22 @@ fn hides_embedded_v8_bundle(region: &Region) -> Result<bool> {
     let mut header = vec![0; length];
     region.read_exact_at(0, &mut header)?;
     Ok(embedded_unity_fs_v8_offset(&header, region.len()).is_some())
+}
+
+/// Refuses blocks-info bytes after the known fields unless they are zero
+/// padding. Their meaning is not verified, so the bounded path will not load
+/// a bundle around them; the ordinary loader and the audit keep their
+/// existing behavior and report.
+fn check_blocks_info_suffix(bundle: &UnityFsBundle) -> Result<()> {
+    let observation = bundle.blocks_info_observation;
+    if observation.remaining_bytes > 0 && !observation.remainder_is_all_zero {
+        return Err(Error::unsupported(format!(
+            "bounded UnityFS snapshot load: {} blocks-info bytes after the known fields are not \
+             zero padding and are not verified",
+            observation.remaining_bytes
+        )));
+    }
+    Ok(())
 }
 
 /// Refuses a storage table this path could not read in full, before any
@@ -1006,7 +1070,12 @@ impl AssetCollection {
         expected_sha256: [u8; 32],
         options: UnityFsRuntimeOptions,
     ) -> std::result::Result<UnityFsSnapshotLoad, UnityFsSnapshotError> {
-        let budget = options.budget.hard_clamped();
+        let UnityFsRuntimeOptions {
+            budget,
+            unity_version_override,
+            strict_unity_versions,
+        } = options;
+        let budget = budget.hard_clamped();
         let snapshot_bytes = u64::try_from(snapshot.len()).map_err(|_| {
             UnityFsSnapshotError::Load(Error::invalid_data("snapshot length does not fit in u64"))
         })?;
@@ -1062,11 +1131,11 @@ impl AssetCollection {
             let label = LoadPath::from_owned(label.into(), &limits, &mut load_budget)?;
             let settings = RootLoadSettings {
                 limits: &limits,
-                unity_version_override: None,
+                unity_version_override: unity_version_override.as_ref(),
                 oodle_decoder: None,
                 unity_cn_key: None,
                 failure_policy: LoadFailurePolicy::Abort,
-                strict_unity_versions: options.strict_unity_versions,
+                strict_unity_versions,
                 bounded: Some(&state),
             };
             let mut collection = Self::default();
@@ -1074,11 +1143,13 @@ impl AssetCollection {
             state.borrow_mut().charge_post_load_objects(&collection)?;
             collection.rebuild_object_metadata(&limits)?;
             let entries = state.borrow().finish()?;
-            Ok((collection, entries))
+            let ordinals_by_file =
+                BoundedLoadState::ordinals_by_file(&entries, collection.serialized_files().len())?;
+            Ok((collection, entries, ordinals_by_file))
         })();
         let state = state.into_inner();
         match result {
-            Ok((collection, entries)) => {
+            Ok((collection, entries, ordinals_by_file)) => {
                 let usage = UnityFsRuntimeUsage {
                     omitted_sprite_atlases: collection.omitted_sprite_atlases(),
                     ..state.usage()
@@ -1086,6 +1157,7 @@ impl AssetCollection {
                 Ok(UnityFsSnapshotLoad {
                     collection,
                     entries,
+                    ordinals_by_file,
                     snapshot_sha256: actual_sha256,
                     snapshot_bytes,
                     usage,
@@ -1776,6 +1848,7 @@ mod tests {
             audit.maximum_total_materialized_string_bytes
         );
         assert_eq!(defaults.maximum_post_load_index_bytes, 256 * 1024 * 1024);
+        assert_eq!(defaults.maximum_post_load_sprite_atlas_entries, 10_000_000);
 
         let raised = UnityFsRuntimeBudget {
             maximum_snapshot_bytes: u64::MAX,
@@ -1807,6 +1880,7 @@ mod tests {
             maximum_post_load_name_assignments: usize::MAX,
             maximum_post_load_name_bytes: usize::MAX,
             maximum_post_load_index_bytes: usize::MAX,
+            maximum_post_load_sprite_atlas_entries: usize::MAX,
         };
         assert_eq!(raised.hard_clamped(), defaults);
 
@@ -1815,6 +1889,23 @@ mod tests {
             ..defaults
         };
         assert_eq!(lowered.hard_clamped(), lowered);
+    }
+
+    #[test]
+    fn the_sprite_atlas_index_has_its_own_ceiling() {
+        // Lowering object rows, which one Sprite packed by several atlases
+        // can outgrow, leaves the atlas index ceiling alone.
+        let few_rows = UnityFsRuntimeBudget {
+            maximum_total_objects: 3,
+            maximum_post_load_sprite_atlas_entries: 17,
+            ..UnityFsRuntimeBudget::default()
+        };
+        assert_eq!(
+            few_rows
+                .asset_load_limits()
+                .maximum_sprite_atlas_index_entries,
+            17
+        );
     }
 
     #[test]
@@ -2315,6 +2406,79 @@ mod tests {
         );
         assert_eq!(bounded.usage().omitted_sprite_atlases, 1);
         assert_eq!(load(&container_bundle()).usage().omitted_sprite_atlases, 0);
+    }
+
+    #[test]
+    fn only_zero_padding_may_follow_known_blocks_info_and_metadata_fields() {
+        let loadable = |metadata_tail: &[u8]| {
+            let mut file = serialized_v22(&[1], &[(0, 8)], metadata_tail);
+            file[CLASS_ID_OFFSET..CLASS_ID_OFFSET + 4]
+                .copy_from_slice(&TRANSFORM_CLASS_ID.to_le_bytes());
+            file
+        };
+        let unverified = |error: UnityFsSnapshotError| {
+            matches!(&error, UnityFsSnapshotError::Load(crate::Error::Unsupported(message))
+                if message.contains("not zero padding"))
+        };
+
+        // Zero padding after the known fields still loads on both levels.
+        load(&unityfs_v8(&loadable(&[]), &[0, 0]));
+        load(&unityfs_v8(&loadable(&[0, 0]), &[]));
+
+        // Unverified bytes are refused, before any entry for the bundle.
+        let bundle_tail = unityfs_v8(&loadable(&[]), &[0, 0x7f]);
+        assert!(unverified(load_with(&bundle_tail, |_| {}).unwrap_err()));
+        let metadata_tail = unityfs_v8(&loadable(&[0x7f]), &[]);
+        assert!(unverified(load_with(&metadata_tail, |_| {}).unwrap_err()));
+
+        // The ordinary loader keeps accepting both.
+        for bytes in [bundle_tail, metadata_tail] {
+            AssetCollection::load("root", Region::from_vec(bytes)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_caller_version_override_reaches_stripped_serialized_files() {
+        let stripped = synthetic_v22_file("0.0.0", &[(TRANSFORM_CLASS_ID, 1, vec![0; 8])], &[]);
+        let bundle = unityfs_v8_entries(&[("stripped.assets", &stripped)], &[]);
+        let version = |load: &UnityFsSnapshotLoad| {
+            load.collection().serialized_files()[0]
+                .file
+                .unity_version
+                .clone()
+        };
+
+        let hinted = load(&bundle);
+        assert_ne!(version(&hinted).full_version, "0.0.0");
+
+        let explicit = crate::unity_version::UnityVersion::new(2022, 3, 62);
+        let options = UnityFsRuntimeOptions {
+            unity_version_override: Some(explicit.clone()),
+            ..UnityFsRuntimeOptions::default()
+        };
+        let overridden = AssetCollection::load_unityfs_v8_snapshot(
+            "root",
+            bundle.clone(),
+            sha256(&bundle),
+            options,
+        )
+        .unwrap();
+        assert_eq!(version(&overridden), explicit);
+
+        // The override matches the ordinary loader's option exactly.
+        let ordinary = AssetCollection::load_with_options(
+            "root",
+            Region::from_vec(bundle),
+            AssetLoadOptions {
+                unity_version_override: Some(explicit),
+                ..AssetLoadOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            format!("{ordinary:?}"),
+            format!("{:?}", overridden.collection())
+        );
     }
 
     #[test]

@@ -570,6 +570,9 @@ def validate_core_mapping(core_source: str, stub_source: str) -> tuple[int, int]
     return len(core), len(INTENTIONAL_RUST_ONLY)
 
 
+_RUST_IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
+
+
 def _public_declaration_names(source: str) -> set[str]:
     names: set[str] = set()
     for line in source.splitlines():
@@ -581,9 +584,9 @@ def _public_declaration_names(source: str) -> set[str]:
             parts = parts[:1] + parts[2:]
         if len(parts) < 3 or parts[1] not in {"fn", "struct", "enum"}:
             continue
-        name = parts[2].split("(", 1)[0].split("<", 1)[0]
-        if name.isidentifier():
-            names.add(name)
+        # The identifier ends at the first punctuation: `(`, `<`, `;`, `{`.
+        if (identifier := _RUST_IDENTIFIER.match(parts[2])) is not None:
+            names.add(identifier.group(0))
     return names
 
 

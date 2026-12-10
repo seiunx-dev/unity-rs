@@ -880,14 +880,18 @@ impl AssetCollection {
         pending: &mut VecDeque<PendingInput>,
         budget: &mut AssetLoadBudget,
     ) -> Result<()> {
-        let bundle = UnityFsBundle::open_with_options(
-            region,
-            BundleOpenOptions {
-                limits: bundle_limits,
-                oodle_decoder: settings.oodle_decoder.cloned(),
-                unity_cn_key: settings.unity_cn_key,
-            },
-        )?;
+        let options = BundleOpenOptions {
+            limits: bundle_limits,
+            oodle_decoder: settings.oodle_decoder.cloned(),
+            unity_cn_key: settings.unity_cn_key,
+        };
+        // The bounded path must see whether the blocks-info suffix is padding;
+        // ordinary opens skip that scan.
+        let bundle = if settings.bounded.is_some() {
+            UnityFsBundle::open_for_audit(region, options)?
+        } else {
+            UnityFsBundle::open_with_options(region, options)?
+        };
         let version_hint = (!bundle.header.common.unity_revision.is_stripped())
             .then(|| bundle.header.common.unity_revision.clone());
         charge_pending_inputs(pending, bundle.entries.len(), budget, settings.limits)?;
@@ -1274,10 +1278,17 @@ impl AssetCollection {
             .file
             .read_asset_bundle_metadata(object_index, limits.container_metadata)?;
         if !bundle.name.is_empty() {
-            // m_AssetBundleName replaces the already charged m_Name, so the
-            // retained replacement is charged too. An empty one keeps m_Name,
-            // which is not charged twice.
-            state.name_budget.charge(bundle.name.len(), limits)?;
+            // A non-empty m_AssetBundleName replaces the already charged
+            // m_Name, so the retained replacement is charged too. When it is
+            // empty the effective name falls back to m_Name, which the name
+            // pass has already paid for and is not charged twice.
+            if bundle
+                .asset_bundle_name
+                .as_deref()
+                .is_some_and(|name| !name.is_empty())
+            {
+                state.name_budget.charge(bundle.name.len(), limits)?;
+            }
             state
                 .metadata
                 .entry_mut((file_index, object.path_id), state.index_budget, limits)?
@@ -4206,6 +4217,43 @@ mod tests {
     }
 
     #[test]
+    fn asset_bundle_names_are_charged_once_whichever_name_is_retained() {
+        let smallest_name_budget = |asset_bundle_name: &str| {
+            let file = SerializedFile::open(Region::from_bytes(synthetic_v22_file(
+                "2022.3.62f1",
+                &[(142, 100, asset_bundle_object_named(asset_bundle_name))],
+                &[],
+            )))
+            .unwrap();
+            let collection = AssetCollection::from_loaded_parts(
+                vec![LoadedSerializedFile {
+                    path: "bundle.assets".to_owned(),
+                    file,
+                }],
+                Vec::new(),
+            );
+            (0..64)
+                .find(|bytes| {
+                    let mut candidate = collection.clone();
+                    candidate
+                        .resolve_object_metadata(AssetLoadLimits {
+                            maximum_total_object_name_bytes: *bytes,
+                            ..AssetLoadLimits::default()
+                        })
+                        .is_ok()
+                })
+                .unwrap()
+        };
+        // An empty m_AssetBundleName falls back to the charged m_Name.
+        assert_eq!(smallest_name_budget(""), "root".len());
+        // A replacing m_AssetBundleName is retained and charged as well.
+        assert_eq!(
+            smallest_name_budget("bundle-name"),
+            "root".len() + "bundle-name".len()
+        );
+    }
+
+    #[test]
     fn rejects_container_counts_ranges_and_assignment_budgets() {
         let source = SerializedFile::open(Region::from_bytes(synthetic_v22_file(
             "2022.3.62f1",
@@ -4806,6 +4854,12 @@ mod tests {
     }
 
     pub(super) fn asset_bundle_object() -> Vec<u8> {
+        asset_bundle_object_named("bundle-name")
+    }
+
+    /// The `AssetBundle` fixture with `m_Name = "root"` and the given
+    /// `m_AssetBundleName`.
+    fn asset_bundle_object_named(asset_bundle_name: &str) -> Vec<u8> {
         let mut object = Vec::new();
         push_aligned_string(&mut object, "root");
         push_i32(&mut object, 2);
@@ -4824,7 +4878,7 @@ mod tests {
         push_i32(&mut object, 0);
         push_pptr(&mut object, 0, 0);
         object.extend_from_slice(&0_u32.to_le_bytes());
-        push_aligned_string(&mut object, "bundle-name");
+        push_aligned_string(&mut object, asset_bundle_name);
         push_i32(&mut object, 0);
         object.push(0);
         object

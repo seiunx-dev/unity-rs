@@ -1044,20 +1044,48 @@ impl SerializedFile {
     /// budget is charged before each bounded read and is never refunded.
     /// `Ok(Err(_))` names the object budget that refused the table, the
     /// shared one or the per-file ceiling; the caller must fail closed.
+    ///
+    /// Metadata bytes after the known fields are refused as `Unsupported`
+    /// unless they are zero padding: their meaning is not verified. The
+    /// ordinary parser keeps accepting them and the audit reports them.
     pub(crate) fn open_with_shared_budget(
         region: Region,
         options: SerializedOpenOptions,
         remaining_objects: &mut usize,
         observation_budget: SerializedObservationBudget,
     ) -> Result<ObjectBudgeted<Self>> {
-        Self::open_with_options_internal(
+        let observation = match Self::open_with_options_internal(
             region,
             options,
             true,
             Some(remaining_objects),
             Some(observation_budget),
-        )
-        .map(|observation| observation.map(|observation| observation.file))
+        )? {
+            Ok(observation) => observation,
+            Err(denial) => return Ok(Err(denial)),
+        };
+        let tail_bytes = observation
+            .metadata_declared_bytes
+            .checked_sub(observation.metadata_known_bytes_consumed)
+            .ok_or_else(|| Error::invalid_data("serialized metadata cursor exceeds its range"))?;
+        if tail_bytes > 0 {
+            let metadata = observation.file.header.metadata_range()?;
+            let tail_start = metadata
+                .start
+                .checked_add(observation.metadata_known_bytes_consumed)
+                .ok_or_else(|| Error::invalid_data("serialized metadata tail start overflowed"))?;
+            if !crate::unityfs_audit::range_is_all_zero(
+                observation.file.region(),
+                tail_start,
+                metadata.end,
+            )? {
+                return Err(Error::unsupported(format!(
+                    "bounded serialized load: {tail_bytes} metadata bytes after the known fields \
+                     are not zero padding and are not verified"
+                )));
+            }
+        }
+        Ok(Ok(observation.file))
     }
 
     // Keeping the header, metadata cursor, and object table in one linear
@@ -1954,7 +1982,38 @@ fn resolve_type_tree_string(
             "type tree string at offset {offset} is {length} bytes, exceeding limit {maximum_string_bytes}"
         )));
     }
-    Ok(String::from_utf8_lossy(&suffix[..length]).into_owned())
+    utf8_lossy_fallible(&suffix[..length])
+}
+
+/// `String::from_utf8_lossy(bytes).into_owned()` with the output reserved
+/// fallibly first, so an input-sized string never aborts on allocation.
+fn utf8_lossy_fallible(bytes: &[u8]) -> Result<String> {
+    let mut output = String::new();
+    output
+        .try_reserve_exact(utf8_lossy_output_length(bytes)?)
+        .map_err(|error| {
+            Error::invalid_data(format!("cannot allocate type tree string: {error}"))
+        })?;
+    let mut remaining = bytes;
+    while !remaining.is_empty() {
+        match std::str::from_utf8(remaining) {
+            Ok(valid) => {
+                output.push_str(valid);
+                break;
+            }
+            Err(error) => {
+                let (valid, rest) = remaining.split_at(error.valid_up_to());
+                output.push_str(std::str::from_utf8(valid).map_err(|_| {
+                    Error::invalid_data("type tree string prefix is not valid UTF-8")
+                })?);
+                output.push(char::REPLACEMENT_CHARACTER);
+                remaining = rest
+                    .get(error.error_len().unwrap_or(rest.len())..)
+                    .unwrap_or(&[]);
+            }
+        }
+    }
+    Ok(output)
 }
 
 fn resolve_type_tree_string_for_parse(
@@ -3440,6 +3499,24 @@ mod tests {
             }
             ObservationBudgetKind::ResolvedStringBytes => limits.resolved_string_bytes = count,
             ObservationBudgetKind::AllocationBytes => limits.allocation_bytes = value,
+        }
+    }
+
+    #[test]
+    fn fallible_lossy_conversion_matches_the_standard_library() {
+        for input in [
+            &b""[..],
+            b"plain",
+            b"\xff",
+            b"a\xffb",
+            b"\xe2\x82",
+            b"\xe2\x82x\xf0\x9f\x98",
+            "ハロー".as_bytes(),
+            b"\xc3\x28\xa0\xa1\xed\xa0\x80",
+        ] {
+            let converted = super::utf8_lossy_fallible(input).unwrap();
+            assert_eq!(converted, String::from_utf8_lossy(input));
+            assert_eq!(converted.capacity(), converted.len());
         }
     }
 

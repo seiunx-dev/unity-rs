@@ -544,7 +544,10 @@ fn open_bundle(
         max_entries: limits.maximum_entries,
         max_entry_read_size: limits.maximum_entry_bytes,
         max_compressed_block_size: limits.maximum_snapshot_bytes,
-        max_uncompressed_block_size: limits.maximum_uncompressed_bundle_bytes,
+        // A fixed structural ceiling per block. The caller's lower aggregate
+        // limit is reported by the stream check before any entry is read, so
+        // it is classified alike whatever the block layout.
+        max_uncompressed_block_size: HARD_MAXIMUM_UNCOMPRESSED_BUNDLE_BYTES,
         ..BundleParseLimits::default()
     };
     match UnityFsBundle::open_for_audit(
@@ -1464,7 +1467,7 @@ fn record_opaque_bundle_range(
     Ok(())
 }
 
-fn range_is_all_zero(region: &Region, start: u64, end: u64) -> Result<bool> {
+pub(crate) fn range_is_all_zero(region: &Region, start: u64, end: u64) -> Result<bool> {
     if start > end || end > region.len() {
         return Err(Error::invalid_data(
             "audit zero-scan range is outside its snapshot",
@@ -1926,6 +1929,19 @@ pub(crate) mod tests {
         assert!(report.findings.iter().any(|finding| {
             finding.code == AuditReasonCode::AuditBudgetExceeded && finding.entry_ordinal == Some(1)
         }));
+    }
+
+    #[test]
+    fn a_single_block_over_the_stream_limit_is_a_budget_finding() {
+        let file = serialized_v22(&[1], &[(0, 1)], &[]);
+        let root = unityfs_v8(&file, &[]);
+        let limits = UnityFsAuditLimits {
+            maximum_uncompressed_bundle_bytes: u64::try_from(file.len()).unwrap() - 1,
+            ..UnityFsAuditLimits::default()
+        };
+        let report = audit_unityfs_v8_snapshot(root, limits).unwrap();
+        assert!(has_code(&report, AuditReasonCode::AuditBudgetExceeded));
+        assert!(!has_code(&report, AuditReasonCode::BundleParserError));
     }
 
     #[test]
