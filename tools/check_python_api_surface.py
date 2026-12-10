@@ -11,13 +11,18 @@ by an ordinary caller.
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
-
 
 ROOT = Path(__file__).resolve().parents[1]
 STUB = ROOT / "crates/unity-rs-python/python/unity_rs/__init__.pyi"
 CONSUMER = ROOT / "crates/unity-rs-python/tests/typecheck_api.py"
 CORE_STUDIO = ROOT / "crates/unity-rs-core/src/studio.rs"
+CORE_AUDIT_SOURCE = ROOT / "crates/unity-rs-core/src/unityfs_audit.rs"
+CORE_BUNDLE_SOURCE = ROOT / "crates/unity-rs-core/src/bundle.rs"
+CORE_SNAPSHOT_SOURCE = ROOT / "crates/unity-rs-core/src/loader/unityfs_snapshot.rs"
+CORE_LIB_SOURCE = ROOT / "crates/unity-rs-core/src/lib.rs"
+CORE_LOADER_SOURCE = ROOT / "crates/unity-rs-core/src/loader.rs"
 PYTHON_BINDING = ROOT / "crates/unity-rs-python/src/lib.rs"
 
 PY_READ_RESOURCE = "UnityRs.read_resource"
@@ -156,6 +161,63 @@ INTENTIONAL_RUST_ONLY = {
         "returns a borrowed Rust StudioObject; Python exposes object_index as "
         "metadata but reads use the managed-compatible file/path key"
     ),
+}
+
+# The opt-in evidence report is a Rust-only Core diagnostic. Binding it before
+# an application schema and explicit non-completeness handling are reviewed
+# would create cross-language copies and encourage callers to treat its rows as
+# asset or clip coverage.
+CORE_AUDIT_RUST_ONLY_DISPOSITION = {
+    "unityfs_audit::audit_unityfs_v8_snapshot": (
+        "owned-snapshot forensic observation only; intentionally not wired to Python"
+    ),
+    "unityfs_audit::UnityFsAuditLimits": "Rust-only bounded observer configuration",
+    "unityfs_audit::AuditByteDomain": "Rust-only observation coordinate metadata",
+    "unityfs_audit::AuditReasonCode": "Rust-only explicit unknown and error classifications",
+    "unityfs_audit::AuditFinding": "Rust-only bounded evidence report rows",
+    "unityfs_audit::AuditObjectIdentity": "Rust-only serialized object-table observations",
+    "unityfs_audit::SerializedV22Observation": "Rust-only v22 candidate observations",
+    "unityfs_audit::UnityFsAuditReport": "Rust-only report with no completeness assertion",
+}
+CORE_AUDIT_BUNDLE_RUST_ONLY_DISPOSITION = {
+    "bundle::BlocksInfoObservation": "Rust-only exact known-field consumption observation",
+}
+
+# The bounded owned-snapshot loader is a Rust-only Core entry point. Its
+# companion mapping describes one immutable collection by position and
+# explicitly does not prove resource, external, or AnimationClip coverage, so
+# binding it before an application schema and evidence rules are reviewed would
+# invite callers to read the mapping as completeness. Associated items are
+# keyed by their owning type, so a same-name item on another type needs its
+# own row.
+CORE_SNAPSHOT_RUST_ONLY_DISPOSITION = {
+    "unityfs_snapshot::UnityFsRuntimeBudget": (
+        "Rust-only fail-closed runtime budget; defaults equal the audit limits"
+    ),
+    "unityfs_snapshot::UnityFsRuntimeOptions": "Rust-only bounded snapshot load options",
+    "unityfs_snapshot::UnityFsBudgetCategory": "Rust-only exhausted-budget classification",
+    "unityfs_snapshot::UnityFsUnsupportedInput": (
+        "Rust-only explicit refusal of nested, wrapped and non-v8 inputs"
+    ),
+    "unityfs_snapshot::UnityFsSnapshotError": "Rust-only typed snapshot load failure",
+    "unityfs_snapshot::UnityFsEntryDisposition": (
+        "Rust-only position the real loader gave one root entry"
+    ),
+    "unityfs_snapshot::UnityFsLoadedEntry": "Rust-only root entry ordinal to table position row",
+    "unityfs_snapshot::UnityFsRuntimeUsage": "Rust-only budget consumption for calibration",
+    "unityfs_snapshot::UnityFsSnapshotLoad": (
+        "Rust-only immutable collection plus companion mapping with no completeness claim"
+    ),
+    "unityfs_snapshot::AssetCollection::load_unityfs_v8_snapshot": (
+        "AssetCollection constructor for one owned snapshot; intentionally not wired to Python"
+    ),
+    "unityfs_snapshot::UnityFsSnapshotLoad::collection": "UnityFsSnapshotLoad accessor to the shared collection",
+    "unityfs_snapshot::UnityFsSnapshotLoad::entries": "UnityFsSnapshotLoad accessor to the entry mapping",
+    "unityfs_snapshot::UnityFsSnapshotLoad::file_index_for_entry": "UnityFsSnapshotLoad ordinal to file_index lookup",
+    "unityfs_snapshot::UnityFsSnapshotLoad::entry_ordinal_for_file": "UnityFsSnapshotLoad file_index to ordinal lookup",
+    "unityfs_snapshot::UnityFsSnapshotLoad::snapshot_sha256": "UnityFsSnapshotLoad verified digest accessor",
+    "unityfs_snapshot::UnityFsSnapshotLoad::snapshot_bytes": "UnityFsSnapshotLoad owned snapshot size accessor",
+    "unityfs_snapshot::UnityFsSnapshotLoad::usage": "UnityFsSnapshotLoad budget consumption accessor",
 }
 
 CORE_IMPL_RANGES = (
@@ -508,6 +570,122 @@ def validate_core_mapping(core_source: str, stub_source: str) -> tuple[int, int]
     return len(core), len(INTENTIONAL_RUST_ONLY)
 
 
+# Rust identifiers may be Unicode (XID); `[^\W\d]` is a Unicode letter or `_`.
+_RUST_IDENTIFIER = re.compile(r"[^\W\d]\w*")
+
+
+def _public_declaration_names(source: str) -> set[str]:
+    names: set[str] = set()
+    for line in source.splitlines():
+        parts = line.strip().split()
+        if parts[:1] != ["pub"]:
+            continue
+        # `pub const fn` is as public as `pub fn`.
+        if parts[1:2] == ["const"]:
+            parts = parts[:1] + parts[2:]
+        if len(parts) < 3 or parts[1] not in {"fn", "struct", "enum"}:
+            continue
+        # The identifier ends at the first punctuation: `(`, `<`, `;`, `{`.
+        if (identifier := _RUST_IDENTIFIER.match(parts[2])) is not None:
+            names.add(identifier.group(0))
+    return names
+
+
+def validate_audit_api_disposition(
+    audit_source: str,
+    bundle_source: str,
+    lib_source: str,
+    audit_disposition: dict[str, str],
+    bundle_disposition: dict[str, str],
+) -> int:
+    """Keep the evidence-only Core API explicitly Rust-only on both bindings."""
+    if "pub mod unityfs_audit;" not in lib_source:
+        raise AuditError("Core does not export the opt-in UnityFS audit module")
+    audit_expected = {
+        key.split("::", 1)[1]
+        for key in audit_disposition
+        if key.startswith("unityfs_audit::")
+    }
+    audit_declared = _public_declaration_names(audit_source)
+    if audit_expected != audit_declared:
+        missing = sorted(audit_declared - audit_expected)
+        stale = sorted(audit_expected - audit_declared)
+        raise AuditError(
+            "UnityFS audit API disposition differs from public Core declarations "
+            f"(unclassified: {missing}; stale: {stale})"
+        )
+    bundle_expected = {
+        key.split("::", 1)[1]
+        for key in bundle_disposition
+        if key.startswith("bundle::")
+    }
+    bundle_declared = _public_declaration_names(bundle_source)
+    missing_bundle = sorted(bundle_expected - bundle_declared)
+    if missing_bundle:
+        raise AuditError(
+            "UnityFS bundle audit API disposition is stale: " + ", ".join(missing_bundle)
+        )
+    all_dispositions = {**audit_disposition, **bundle_disposition}
+    if any(not reason.strip() for reason in all_dispositions.values()):
+        raise AuditError("Core audit API dispositions require concrete Rust-only reasons")
+    return len(all_dispositions)
+
+
+_SNAPSHOT_DECLARATION = re.compile(
+    r"^\s*pub\s+(?:const\s+)?(?:fn|struct|enum)\s+([^\W\d]\w*)"
+)
+# A top-level inherent or trait impl; the owner is the implementing type.
+_IMPL_HEADER = re.compile(
+    r"^impl(?:<[^>]*>)?\s+(?:[^\W\d][\w:]*(?:<[^>]*>)?\s+for\s+)?([^\W\d]\w*)"
+)
+
+
+def _snapshot_declarations(source: str) -> set[str]:
+    """Public declarations before the test module, with each associated item
+    qualified by the type whose top-level impl block declares it."""
+    declared: set[str] = set()
+    owner: str | None = None
+    for line in source.split("#[cfg(test)]", 1)[0].splitlines():
+        if (impl := _IMPL_HEADER.match(line)) is not None:
+            owner = impl.group(1)
+            continue
+        if line.startswith("}"):
+            owner = None
+            continue
+        if (match := _SNAPSHOT_DECLARATION.match(line)) is None:
+            continue
+        name = match.group(1)
+        declared.add(name if owner is None or not line[:1].isspace() else f"{owner}::{name}")
+    return declared
+
+
+def validate_snapshot_api_disposition(
+    snapshot_source: str,
+    loader_source: str,
+    lib_source: str,
+    disposition: dict[str, str],
+) -> int:
+    """Keep the bounded snapshot loader explicitly Rust-only on both bindings."""
+    if "pub mod loader;" not in lib_source:
+        raise AuditError("Core does not export the loader module")
+    if "pub mod unityfs_snapshot;" not in loader_source:
+        raise AuditError("Core loader does not export the bounded UnityFS snapshot module")
+    declared = _snapshot_declarations(snapshot_source)
+    expected = {
+        key.split("::", 1)[1]
+        for key in disposition
+        if key.startswith("unityfs_snapshot::")
+    }
+    if expected != declared or len(expected) != len(disposition):
+        raise AuditError(
+            "UnityFS snapshot API disposition differs from public Core declarations "
+            f"(unclassified: {sorted(declared - expected)}; stale: {sorted(expected - declared)})"
+        )
+    if any(not reason.strip() for reason in disposition.values()):
+        raise AuditError("Core snapshot API dispositions require concrete Rust-only reasons")
+    return len(disposition)
+
+
 def consumed_members(source: str) -> tuple[set[str], set[str]]:
     tree = ast.parse(source, feature_version=(3, 9))
     consumer = next(
@@ -592,6 +770,19 @@ def main() -> None:
             CORE_STUDIO.read_text(encoding="utf-8"),
             STUB.read_text(encoding="utf-8"),
         )
+        audit_apis = validate_audit_api_disposition(
+            CORE_AUDIT_SOURCE.read_text(encoding="utf-8"),
+            CORE_BUNDLE_SOURCE.read_text(encoding="utf-8"),
+            CORE_LIB_SOURCE.read_text(encoding="utf-8"),
+            CORE_AUDIT_RUST_ONLY_DISPOSITION,
+            CORE_AUDIT_BUNDLE_RUST_ONLY_DISPOSITION,
+        )
+        snapshot_apis = validate_snapshot_api_disposition(
+            CORE_SNAPSHOT_SOURCE.read_text(encoding="utf-8"),
+            CORE_LOADER_SOURCE.read_text(encoding="utf-8"),
+            CORE_LIB_SOURCE.read_text(encoding="utf-8"),
+            CORE_SNAPSHOT_RUST_ONLY_DISPOSITION,
+        )
         validate_texture_gil_boundary(PYTHON_BINDING.read_text(encoding="utf-8"))
         validate_sprite_atlas_gil_boundary(
             PYTHON_BINDING.read_text(encoding="utf-8")
@@ -611,6 +802,8 @@ def main() -> None:
         "Python API surface audit passed "
         f"({methods} methods, {properties} properties; "
         f"{core_methods} Core methods classified, {rust_only} Rust-only; "
+        f"{audit_apis} evidence-only Core audit APIs and "
+        f"{snapshot_apis} bounded snapshot-loader APIs intentionally Rust-only; "
         "texture rows, SpriteAtlas tables, binary payloads, Cubism JSON and "
         "result tables detached)"
     )

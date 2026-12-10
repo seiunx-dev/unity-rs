@@ -54,6 +54,7 @@ pub mod scene_hierarchy;
 pub mod scene_textures;
 pub mod serialized;
 pub mod serialized_file;
+mod sha256;
 pub mod shader;
 pub mod simple_assets;
 pub mod source;
@@ -66,6 +67,7 @@ pub mod type_tree;
 pub mod type_tree_dump;
 pub mod unity_cn;
 pub mod unity_version;
+pub mod unityfs_audit;
 /// Vendored third-party decoders; see the module documentation for why.
 mod vendor;
 mod version_gate;

@@ -206,6 +206,89 @@ pub struct UnityFsBundle {
     pub bundle_end: u64,
     entry_read_limit: u64,
     decoder: BlockDecoder,
+    pub(crate) blocks_info_observation: BlocksInfoObservation,
+    pub(crate) header_end: u64,
+    pub(crate) blocks_info_return_position: u64,
+    pub(crate) blocks_info_offset: u64,
+    pub(crate) blocks_info_end: u64,
+    pub(crate) block_data_limit: u64,
+    pub(crate) compressed_block_data_end: u64,
+}
+
+/// Bytes consumed by the known fields of the decompressed blocks-info table.
+/// A remainder is intentionally not interpreted as parsed metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlocksInfoObservation {
+    /// Total decompressed blocks-info bytes declared by the bundle header.
+    pub declared_bytes: u64,
+    /// Cursor position after the parser consumed all currently known fields.
+    pub known_bytes_consumed: u64,
+    /// Uninterpreted suffix length after the known fields.
+    pub remaining_bytes: u64,
+    /// Whether the uninterpreted suffix contains only zero bytes.
+    pub remainder_is_all_zero: bool,
+}
+
+/// Shared work budget used only by the opt-in `UnityFS` coverage observer and
+/// the opt-in bounded runtime snapshot loader. Ordinary entry reads
+/// deliberately do not use or mutate this budget.
+#[derive(Debug)]
+pub(crate) struct AuditBlockBudget {
+    compressed_bytes: u64,
+    uncompressed_bytes: u64,
+    attempts: usize,
+    checks: usize,
+}
+
+impl AuditBlockBudget {
+    pub(crate) const fn new(
+        compressed_bytes: u64,
+        uncompressed_bytes: u64,
+        attempts: usize,
+        checks: usize,
+    ) -> Self {
+        Self {
+            compressed_bytes,
+            uncompressed_bytes,
+            attempts,
+            checks,
+        }
+    }
+
+    fn check_block(&mut self) -> bool {
+        if self.checks == 0 {
+            return false;
+        }
+        self.checks -= 1;
+        true
+    }
+
+    fn charge_block_attempt(&mut self, compressed_bytes: u64, uncompressed_bytes: u64) -> bool {
+        if self.attempts == 0
+            || compressed_bytes > self.compressed_bytes
+            || uncompressed_bytes > self.uncompressed_bytes
+        {
+            return false;
+        }
+        self.attempts -= 1;
+        self.compressed_bytes -= compressed_bytes;
+        self.uncompressed_bytes -= uncompressed_bytes;
+        true
+    }
+
+    fn charge_uncompressed_copy(&mut self, bytes: u64) -> bool {
+        self.charge_block_attempt(bytes, bytes)
+    }
+
+    /// Unspent `(compressed bytes, uncompressed bytes, attempts, checks)`.
+    pub(crate) const fn remaining(&self) -> (u64, u64, usize, usize) {
+        (
+            self.compressed_bytes,
+            self.uncompressed_bytes,
+            self.attempts,
+            self.checks,
+        )
+    }
 }
 
 /// Everything needed to turn one storage block back into its bytes: the
@@ -487,10 +570,25 @@ impl UnityFsBundle {
         )
     }
 
+    pub fn open_with_options(region: &Region, options: BundleOpenOptions) -> Result<Self> {
+        Self::open_inner(region, options, RemainderScan::Skip)
+    }
+
+    /// Opens a bundle for the opt-in coverage audit, which also reports
+    /// whether the uninterpreted blocks-info suffix is all zero. Ordinary
+    /// opens never scan that suffix.
+    pub(crate) fn open_for_audit(region: &Region, options: BundleOpenOptions) -> Result<Self> {
+        Self::open_inner(region, options, RemainderScan::Scan)
+    }
+
     // Keeping the header, blocks-info location, and logical block mapping in one
     // linear routine makes the format's position transitions auditable.
     #[allow(clippy::too_many_lines)]
-    pub fn open_with_options(region: &Region, options: BundleOpenOptions) -> Result<Self> {
+    fn open_inner(
+        region: &Region,
+        options: BundleOpenOptions,
+        remainder_scan: RemainderScan,
+    ) -> Result<Self> {
         let BundleOpenOptions {
             limits,
             oodle_decoder,
@@ -526,6 +624,7 @@ impl UnityFsBundle {
             decryptor,
         } = layout;
 
+        let header_end = reader.position()?;
         align_blocks_info(&mut reader, bundle_start, &common, flags, bundle_end)?;
         let blocks_info_return_position = reader.position()?;
 
@@ -545,7 +644,16 @@ impl UnityFsBundle {
             limits,
             oodle_decoder.as_deref(),
         )?;
-        let (blocks_info_hash, mut blocks, entries) = parse_blocks_info(&blocks_info, limits)?;
+        let parsed_blocks_info = parse_blocks_info_observed(&blocks_info, limits, remainder_scan)?;
+        let BlocksInfoParse {
+            hash: blocks_info_hash,
+            mut blocks,
+            entries,
+            observation: blocks_info_observation,
+        } = parsed_blocks_info;
+        let blocks_info_end = blocks_info_offset
+            .checked_add(compressed_size)
+            .ok_or_else(|| Error::invalid_data("UnityFS blocks info range overflowed"))?;
 
         if block_info_needs_padding(&common, flags) {
             align_relative(&mut reader, bundle_start, 16, bundle_end)?;
@@ -582,6 +690,13 @@ impl UnityFsBundle {
             data_offset,
             bundle_end,
             entry_read_limit: limits.max_entry_read_size,
+            blocks_info_observation,
+            header_end,
+            blocks_info_return_position,
+            blocks_info_offset,
+            blocks_info_end,
+            block_data_limit,
+            compressed_block_data_end: compressed_offset,
             decoder: BlockDecoder {
                 region: bundle_region,
                 max_lzma_memory_kib: limits.max_lzma_memory_kib,
@@ -716,6 +831,177 @@ impl UnityFsBundle {
             )));
         }
         Ok(written)
+    }
+
+    /// Reads one entry for the opt-in coverage observer. The shared budget is
+    /// charged before every block check and before each actual block read or
+    /// decompression attempt. Failed decoder calls remain charged. `None`
+    /// means a shared budget was exhausted; parser and I/O errors stay `Err`.
+    pub(crate) fn read_entry_for_audit(
+        &self,
+        index: usize,
+        cache: &mut BlockDecodeCache,
+        budget: &mut AuditBlockBudget,
+    ) -> Result<Option<Vec<u8>>> {
+        let entry = self.entries.get(index).ok_or_else(|| {
+            Error::invalid_data(format!("UnityFS entry index {index} is out of range"))
+        })?;
+        if entry.size > self.entry_read_limit {
+            return Err(Error::invalid_data(format!(
+                "UnityFS entry is {} bytes, exceeding the configured read limit {}",
+                entry.size, self.entry_read_limit
+            )));
+        }
+        let length = usize::try_from(entry.size)
+            .map_err(|_| Error::invalid_data("UnityFS entry is too large for this platform"))?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(length).map_err(|error| {
+            Error::invalid_data(format!("cannot allocate UnityFS entry: {error}"))
+        })?;
+        let Some(copied) = self.copy_entry_range_for_audit(index, &mut bytes, cache, budget)?
+        else {
+            return Ok(None);
+        };
+        if copied != entry.size {
+            return Err(Error::invalid_data(format!(
+                "UnityFS entry {:?} mapped {copied} bytes but declares {} bytes",
+                entry.path, entry.size
+            )));
+        }
+        Ok(Some(bytes))
+    }
+
+    fn copy_entry_range_for_audit<W: Write>(
+        &self,
+        index: usize,
+        output: &mut W,
+        cache: &mut BlockDecodeCache,
+        budget: &mut AuditBlockBudget,
+    ) -> Result<Option<u64>> {
+        let entry = self.entries.get(index).ok_or_else(|| {
+            Error::invalid_data(format!("UnityFS entry index {index} is out of range"))
+        })?;
+        if entry.size == 0 {
+            return Ok(Some(0));
+        }
+        let entry_end = entry
+            .offset
+            .checked_add(entry.size)
+            .ok_or_else(|| Error::invalid_data("UnityFS entry range overflowed"))?;
+        let Some(first_block) = self.first_block_ending_after(entry.offset, budget)? else {
+            return Ok(None);
+        };
+        let Some(end_block) = self.first_block_starting_at_or_after(entry_end, budget) else {
+            return Ok(None);
+        };
+        let mut written = 0_u64;
+
+        for block_index in first_block..end_block {
+            if !budget.check_block() {
+                return Ok(None);
+            }
+            let block = &self.blocks[block_index];
+            let block_end = block
+                .uncompressed_offset
+                .checked_add(u64::from(block.uncompressed_size))
+                .ok_or_else(|| Error::invalid_data("UnityFS block range overflowed"))?;
+            let overlap_start = max(entry.offset, block.uncompressed_offset);
+            let overlap_end = min(entry_end, block_end);
+            if overlap_start >= overlap_end {
+                continue;
+            }
+            let length = overlap_end - overlap_start;
+            match block.compression {
+                CompressionType::None => {
+                    if !budget.charge_uncompressed_copy(length) {
+                        return Ok(None);
+                    }
+                    let source_offset = block
+                        .compressed_offset
+                        .checked_add(overlap_start - block.uncompressed_offset)
+                        .ok_or_else(|| Error::invalid_data("UnityFS source offset overflowed"))?;
+                    self.decoder
+                        .region
+                        .copy_range(source_offset, length, output)?;
+                }
+                CompressionType::Lz4
+                | CompressionType::Lz4Hc
+                | CompressionType::Lzma
+                | CompressionType::Zstd
+                | CompressionType::Oodle => {
+                    let Some(decoded) =
+                        self.decoded_block_for_audit(block, block_index, cache, budget)?
+                    else {
+                        return Ok(None);
+                    };
+                    let relative_start = usize::try_from(overlap_start - block.uncompressed_offset)
+                        .map_err(|_| Error::invalid_data("UnityFS block overlap is too large"))?;
+                    let overlap_length = usize::try_from(length)
+                        .map_err(|_| Error::invalid_data("UnityFS block overlap is too large"))?;
+                    let relative_end = relative_start
+                        .checked_add(overlap_length)
+                        .ok_or_else(|| Error::invalid_data("UnityFS overlap range overflowed"))?;
+                    output.write_all(decoded.get(relative_start..relative_end).ok_or_else(
+                        || Error::invalid_data("UnityFS overlap exceeds decoded block"),
+                    )?)?;
+                }
+                compression => {
+                    return Err(Error::unsupported(format!(
+                        "UnityFS {compression:?} data block decompression"
+                    )));
+                }
+            }
+            written = written
+                .checked_add(length)
+                .ok_or_else(|| Error::invalid_data("UnityFS entry byte count overflowed"))?;
+        }
+        Ok(Some(written))
+    }
+
+    fn first_block_ending_after(
+        &self,
+        offset: u64,
+        budget: &mut AuditBlockBudget,
+    ) -> Result<Option<usize>> {
+        first_block_ending_after(&self.blocks, offset, budget)
+    }
+
+    fn first_block_starting_at_or_after(
+        &self,
+        offset: u64,
+        budget: &mut AuditBlockBudget,
+    ) -> Option<usize> {
+        first_block_starting_at_or_after(&self.blocks, offset, budget)
+    }
+
+    fn decoded_block_for_audit<'cache>(
+        &self,
+        block: &StorageBlock,
+        block_index: usize,
+        cache: &'cache mut BlockDecodeCache,
+        budget: &mut AuditBlockBudget,
+    ) -> Result<Option<&'cache [u8]>> {
+        if cache.slot.as_ref().map(|(cached, _)| *cached) != Some(block_index) {
+            let Some(decoded) = decode_under_audit_budget(
+                budget,
+                u64::from(block.compressed_size),
+                u64::from(block.uncompressed_size),
+                || self.decoder.decode(block, block_index),
+            )?
+            else {
+                return Ok(None);
+            };
+            cache.slot = Some((block_index, decoded));
+        }
+        let Some((cached_index, decoded)) = cache.slot.as_ref() else {
+            return Err(Error::invalid_data("UnityFS observer block cache is empty"));
+        };
+        if *cached_index != block_index {
+            return Err(Error::invalid_data(
+                "UnityFS observer block cache changed unexpectedly",
+            ));
+        }
+        Ok(Some(decoded))
     }
 
     /// Writes the `length` bytes of `block` starting at `overlap_start`.
@@ -866,6 +1152,65 @@ impl UnityFsBundle {
         self.fill_entry(index, &mut bytes, cache)?;
         Ok(bytes)
     }
+}
+
+fn first_block_ending_after(
+    blocks: &[StorageBlock],
+    offset: u64,
+    budget: &mut AuditBlockBudget,
+) -> Result<Option<usize>> {
+    let mut low = 0;
+    let mut high = blocks.len();
+    while low < high {
+        if !budget.check_block() {
+            return Ok(None);
+        }
+        let middle = low + (high - low) / 2;
+        let block = &blocks[middle];
+        let end = block
+            .uncompressed_offset
+            .checked_add(u64::from(block.uncompressed_size))
+            .ok_or_else(|| Error::invalid_data("UnityFS block range overflowed"))?;
+        if end <= offset {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    Ok(Some(low))
+}
+
+fn first_block_starting_at_or_after(
+    blocks: &[StorageBlock],
+    offset: u64,
+    budget: &mut AuditBlockBudget,
+) -> Option<usize> {
+    let mut low = 0;
+    let mut high = blocks.len();
+    while low < high {
+        if !budget.check_block() {
+            return None;
+        }
+        let middle = low + (high - low) / 2;
+        if blocks[middle].uncompressed_offset < offset {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    Some(low)
+}
+
+fn decode_under_audit_budget<T>(
+    budget: &mut AuditBlockBudget,
+    compressed_bytes: u64,
+    uncompressed_bytes: u64,
+    decode: impl FnOnce() -> Result<T>,
+) -> Result<Option<T>> {
+    if !budget.charge_block_attempt(compressed_bytes, uncompressed_bytes) {
+        return Ok(None);
+    }
+    decode().map(Some)
 }
 
 fn validate_unity_fs_signature(common: &BundleHeader) -> Result<bool> {
@@ -1479,10 +1824,34 @@ fn decompress_lz4_into(input: &[u8], output: &mut [u8], context: &str) -> Result
     Ok(())
 }
 
+struct BlocksInfoParse {
+    hash: [u8; 16],
+    blocks: Vec<StorageBlock>,
+    entries: Vec<BundleEntry>,
+    observation: BlocksInfoObservation,
+}
+
+#[cfg(test)]
 fn parse_blocks_info(
     bytes: &[u8],
     limits: BundleParseLimits,
 ) -> Result<([u8; 16], Vec<StorageBlock>, Vec<BundleEntry>)> {
+    let parsed = parse_blocks_info_observed(bytes, limits, RemainderScan::Skip)?;
+    Ok((parsed.hash, parsed.blocks, parsed.entries))
+}
+
+/// Whether a blocks-info parse checks its uninterpreted suffix for zeros.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemainderScan {
+    Skip,
+    Scan,
+}
+
+fn parse_blocks_info_observed(
+    bytes: &[u8],
+    limits: BundleParseLimits,
+    remainder_scan: RemainderScan,
+) -> Result<BlocksInfoParse> {
     let mut reader = EndianReader::new(Cursor::new(bytes), Endian::Big);
     let hash_bytes = reader.read_bytes(16)?;
     let blocks_info_hash = hash_bytes
@@ -1543,7 +1912,35 @@ fn parse_blocks_info(
         });
     }
 
-    Ok((blocks_info_hash, blocks, entries))
+    let known_bytes_consumed = reader.position()?;
+    let declared_bytes = reader.len()?;
+    let remaining_bytes = declared_bytes
+        .checked_sub(known_bytes_consumed)
+        .ok_or_else(|| Error::invalid_data("UnityFS blocks-info cursor exceeds its input"))?;
+    let remainder_is_all_zero = match remainder_scan {
+        // Ordinary opens never read the suffix; the field is crate-internal
+        // there and only the audit, which scans, reports it.
+        RemainderScan::Skip => false,
+        RemainderScan::Scan => {
+            let consumed_length = usize::try_from(known_bytes_consumed)
+                .map_err(|_| Error::invalid_data("UnityFS blocks-info cursor is too large"))?;
+            bytes
+                .get(consumed_length..)
+                .is_some_and(|tail| tail.iter().all(|byte| *byte == 0))
+        }
+    };
+
+    Ok(BlocksInfoParse {
+        hash: blocks_info_hash,
+        blocks,
+        entries,
+        observation: BlocksInfoObservation {
+            declared_bytes,
+            known_bytes_consumed,
+            remaining_bytes,
+            remainder_is_all_zero,
+        },
+    })
 }
 
 fn checked_count(value: i32, field: &str, maximum: usize) -> Result<usize> {
@@ -1583,10 +1980,12 @@ mod tests {
     use crate::source::{Region, Source};
 
     use super::{
-        ArchiveFlags, BLOCK_INFO_NEEDS_PADDING_AT_START, BLOCKS_AND_DIRECTORY_INFO_COMBINED,
-        BLOCKS_INFO_AT_END, BundleHeader, BundleOpenOptions, BundleParseLimits, CompressionType,
-        OodleDecoder, UNITY_CN_HEADER_BYTES, UNITY_CN_V1_FLAG, UNITY_CN_V2_V3_FLAGS, UnityFsBundle,
-        has_unity_cn_flag, parse_blocks_info,
+        ArchiveFlags, AuditBlockBudget, BLOCK_INFO_NEEDS_PADDING_AT_START,
+        BLOCKS_AND_DIRECTORY_INFO_COMBINED, BLOCKS_INFO_AT_END, BundleHeader, BundleOpenOptions,
+        BundleParseLimits, CompressionType, OodleDecoder, StorageBlock, UNITY_CN_HEADER_BYTES,
+        UNITY_CN_V1_FLAG, UNITY_CN_V2_V3_FLAGS, UnityFsBundle, decode_under_audit_budget,
+        first_block_ending_after, first_block_starting_at_or_after, has_unity_cn_flag,
+        parse_blocks_info,
     };
 
     const PAYLOAD: &[u8] = b"native-rust-payload";
@@ -2727,6 +3126,91 @@ mod tests {
         assert!(error.to_string().contains("starts before"), "{error}");
         bundle.entries[0].offset = u64::MAX;
         assert!(bundle.entry_region(0).is_err());
+    }
+
+    #[test]
+    fn audit_decode_budget_charges_failed_and_rotating_attempts_before_decode() {
+        let declared_block_size = 256 * 1024 * 1024;
+        let mut failure_budget =
+            AuditBlockBudget::new(512 * 1024 * 1024, declared_block_size, 100_000, 100);
+        let mut calls = 0;
+        let failed = decode_under_audit_budget(
+            &mut failure_budget,
+            1,
+            declared_block_size,
+            || -> crate::Result<()> {
+                calls += 1;
+                Err(Error::invalid_data("injected decoder failure"))
+            },
+        );
+        assert!(
+            matches!(failed, Err(Error::InvalidData(message)) if message == "injected decoder failure")
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(
+            failure_budget.remaining(),
+            (512 * 1024 * 1024 - 1, 0, 99_999, 100)
+        );
+
+        for _ in 0..100_000 {
+            let denied =
+                decode_under_audit_budget(&mut failure_budget, 1, declared_block_size, || {
+                    calls += 1;
+                    Ok(())
+                })
+                .unwrap();
+            if denied.is_none() {
+                break;
+            }
+        }
+        assert_eq!(
+            calls, 1,
+            "a failed large block cannot be retried for every entry"
+        );
+
+        let mut rotation_budget = AuditBlockBudget::new(2, 8, 2, 10);
+        for _ in 0..2 {
+            assert_eq!(
+                decode_under_audit_budget(&mut rotation_budget, 1, 4, || Ok(())).unwrap(),
+                Some(())
+            );
+        }
+        assert_eq!(
+            decode_under_audit_budget(&mut rotation_budget, 1, 4, || Ok(())).unwrap(),
+            None,
+            "successful cache rotations consume the same shared attempt budget"
+        );
+        assert_eq!(rotation_budget.remaining(), (0, 0, 0, 10));
+    }
+
+    #[test]
+    fn audit_entry_block_search_is_logarithmic_and_charged() {
+        let blocks: Vec<_> = (0..1024_u64)
+            .map(|offset| StorageBlock {
+                compressed_size: 1,
+                uncompressed_size: 1,
+                flags: 0,
+                compression: CompressionType::None,
+                compressed_offset: offset,
+                uncompressed_offset: offset,
+            })
+            .collect();
+        let mut budget = AuditBlockBudget::new(0, 0, 0, 1024 * 32);
+        let initial_checks = budget.remaining().3;
+        for offset in 0..1024_u64 {
+            let before = budget.remaining().3;
+            let first = first_block_ending_after(&blocks, offset, &mut budget)
+                .unwrap()
+                .unwrap();
+            let end = first_block_starting_at_or_after(&blocks, offset + 1, &mut budget).unwrap();
+            assert_eq!(first, usize::try_from(offset).unwrap());
+            assert_eq!(end, first + 1);
+            assert!(budget.check_block());
+            assert!(before - budget.remaining().3 <= 32);
+        }
+        let used_checks = initial_checks - budget.remaining().3;
+        assert!(used_checks < 1024 * 32);
+        assert!(budget.remaining().3 > 0);
     }
 
     fn make_encoded_data_bundle(data: &[u8], compression: CompressionType) -> Vec<u8> {

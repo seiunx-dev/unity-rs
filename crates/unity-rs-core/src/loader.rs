@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
@@ -31,6 +32,10 @@ use crate::unity_cn::UnityCnKey;
 use crate::unity_version::UnityVersion;
 use crate::web_file::{WebFile, WebParseLimits};
 use crate::{Error, Result};
+
+pub mod unityfs_snapshot;
+
+use unityfs_snapshot::BoundedLoadState;
 
 /// Default maximum UTF-8 byte length of one root label or discovered nested path.
 pub const DEFAULT_MAXIMUM_LOAD_PATH_BYTES: usize = 1024 * 1024;
@@ -142,6 +147,10 @@ struct RootLoadSettings<'a> {
     unity_cn_key: Option<UnityCnKey>,
     failure_policy: LoadFailurePolicy,
     strict_unity_versions: bool,
+    /// Present only for the opt-in bounded `UnityFS` snapshot load. Every
+    /// ordinary `load*` entry point leaves this `None`, which keeps their
+    /// behavior and budgets exactly as they were.
+    bounded: Option<&'a RefCell<BoundedLoadState>>,
 }
 
 #[derive(Clone, Default)]
@@ -271,6 +280,8 @@ struct SpriteAtlasIndex {
     atlases: Vec<IndexedSpriteAtlas>,
     /// Packed-Sprite assignments sorted by Sprite identity, then atlas order.
     assignments: Vec<SpriteAtlasAssignment>,
+    /// `SpriteAtlas` objects left out because they could not be read.
+    omitted: usize,
 }
 
 /// Maximum decoded texture pages retained by [`SpriteTextureCache`].
@@ -450,6 +461,7 @@ fn enqueue_wrapped_input(
         region,
         depth: input.depth + 1,
         unity_version_hint: input.unity_version_hint,
+        entry_ordinal: None,
     });
     Ok(())
 }
@@ -461,6 +473,7 @@ fn enqueue_nested_input(
     region: Region,
     charge_region: bool,
     unity_version_hint: Option<UnityVersion>,
+    entry_ordinal: Option<usize>,
     limits: &AssetLoadLimits,
     pending: &mut VecDeque<PendingInput>,
     budget: &mut AssetLoadBudget,
@@ -473,6 +486,7 @@ fn enqueue_nested_input(
         region,
         depth: input.depth + 1,
         unity_version_hint,
+        entry_ordinal,
     });
     Ok(())
 }
@@ -590,6 +604,7 @@ impl AssetCollection {
                 unity_cn_key,
                 failure_policy,
                 strict_unity_versions,
+                bounded: None,
             },
             &mut budget,
         )?;
@@ -619,6 +634,7 @@ impl AssetCollection {
             unity_cn_key,
             failure_policy,
             strict_unity_versions,
+            bounded: None,
         };
         let mut collection = Self::default();
         let mut budget = AssetLoadBudget::default();
@@ -692,6 +708,7 @@ impl AssetCollection {
             unity_cn_key,
             failure_policy,
             strict_unity_versions,
+            bounded: None,
         };
         let mut collection = Self::default();
         for (label, region) in inputs {
@@ -717,6 +734,7 @@ impl AssetCollection {
             region,
             depth: 0,
             unity_version_hint: None,
+            entry_ordinal: None,
         });
 
         while let Some(input) = pending.pop_front() {
@@ -742,12 +760,11 @@ impl AssetCollection {
         pending: &mut VecDeque<PendingInput>,
         budget: &mut AssetLoadBudget,
     ) -> Result<()> {
+        if let Some(bounded) = settings.bounded {
+            bounded.borrow_mut().check_input_shape(&input, detection)?;
+        }
         match detection.file_type {
-            FileType::AssetsFile => self.load_serialized_input(
-                input,
-                settings.unity_version_override,
-                settings.strict_unity_versions,
-            ),
+            FileType::AssetsFile => self.load_serialized_input(input, settings),
             FileType::BundleFile => {
                 Self::load_bundle_input(&input, detection.data_offset, settings, pending, budget)
             }
@@ -761,32 +778,43 @@ impl AssetCollection {
                 enqueue_wrapped_input(input, region, settings.limits, pending, budget)
             }
             FileType::ZipFile => Self::load_zip_input(&input, settings.limits, pending, budget),
-            FileType::ResourceFile => self.load_resource_input(input),
+            FileType::ResourceFile => self.load_resource_input(input, settings),
         }
     }
 
     fn load_serialized_input(
         &mut self,
         input: PendingInput,
-        unity_version_override: Option<&UnityVersion>,
-        strict_unity_versions: bool,
+        settings: &RootLoadSettings<'_>,
     ) -> Result<()> {
         self.serialized_files.try_reserve(1).map_err(|error| {
             Error::invalid_data(format!("cannot grow loaded serialized-file table: {error}"))
         })?;
-        let file = SerializedFile::open_with_options(
-            input.region,
-            SerializedOpenOptions {
-                unity_version_override: unity_version_override.cloned(),
-                bundle_version_hint: input.unity_version_hint,
-                strict_unity_versions,
-                ..SerializedOpenOptions::default()
-            },
-        )?;
+        let options = SerializedOpenOptions {
+            unity_version_override: settings.unity_version_override.cloned(),
+            bundle_version_hint: input.unity_version_hint,
+            strict_unity_versions: settings.strict_unity_versions,
+            ..SerializedOpenOptions::default()
+        };
+        let file = match settings.bounded {
+            Some(bounded) => bounded
+                .borrow_mut()
+                .open_serialized_file(input.region, options)?,
+            None => SerializedFile::open_with_options(input.region, options)?,
+        };
+        // The one append: this index is the runtime `file_index` every later
+        // object identity refers to. It is a position in `serialized_files`,
+        // not the UnityFS entry ordinal.
+        let file_index = self.serialized_files.len();
         self.serialized_files.push(LoadedSerializedFile {
             path: input.path.into_string(),
             file,
         });
+        if let Some(bounded) = settings.bounded {
+            bounded
+                .borrow_mut()
+                .record_serialized_file(input.entry_ordinal, file_index)?;
+        }
         Ok(())
     }
 
@@ -803,7 +831,10 @@ impl AssetCollection {
             .checked_sub(data_offset)
             .ok_or_else(|| Error::invalid_data("bundle offset exceeds its input"))?;
         let bundle_region = input.region.subregion(data_offset, length)?;
-        let bundle_limits = bundle_parse_limits(settings.limits);
+        let bundle_limits = match settings.bounded {
+            Some(bounded) => bounded.borrow().bundle_limits(),
+            None => bundle_parse_limits(settings.limits),
+        };
         let common =
             BundleHeader::read(&mut EndianReader::new(bundle_region.cursor(), Endian::Big))?;
         match common.signature.as_str() {
@@ -849,27 +880,41 @@ impl AssetCollection {
         pending: &mut VecDeque<PendingInput>,
         budget: &mut AssetLoadBudget,
     ) -> Result<()> {
-        let bundle = UnityFsBundle::open_with_options(
-            region,
-            BundleOpenOptions {
-                limits: bundle_limits,
-                oodle_decoder: settings.oodle_decoder.cloned(),
-                unity_cn_key: settings.unity_cn_key,
-            },
-        )?;
+        let options = BundleOpenOptions {
+            limits: bundle_limits,
+            oodle_decoder: settings.oodle_decoder.cloned(),
+            unity_cn_key: settings.unity_cn_key,
+        };
+        // The bounded path must see whether the blocks-info suffix is padding;
+        // ordinary opens skip that scan.
+        let bundle = if settings.bounded.is_some() {
+            UnityFsBundle::open_for_audit(region, options)?
+        } else {
+            UnityFsBundle::open_with_options(region, options)?
+        };
         let version_hint = (!bundle.header.common.unity_revision.is_stripped())
             .then(|| bundle.header.common.unity_revision.clone());
         charge_pending_inputs(pending, bundle.entries.len(), budget, settings.limits)?;
+        if let Some(bounded) = settings.bounded {
+            bounded.borrow_mut().begin_bundle(&bundle)?;
+        }
         let mut block_cache = crate::bundle::BlockDecodeCache::new();
         for index in 0..bundle.entries.len() {
             let entry = &bundle.entries[index];
-            let region = Region::from_vec(bundle.read_entry_with_cache(index, &mut block_cache)?);
+            let bytes = match settings.bounded {
+                Some(bounded) => bounded.borrow_mut().read_entry(&bundle, index)?,
+                None => bundle.read_entry_with_cache(index, &mut block_cache)?,
+            };
+            let region = Region::from_vec(bytes);
             enqueue_nested_input(
                 input,
                 &entry.path,
                 region,
                 true,
                 version_hint.clone(),
+                // The real enqueue: the root entry-table ordinal travels with
+                // the pending input until it is appended to a table.
+                settings.bounded.map(|_| index),
                 settings.limits,
                 pending,
                 budget,
@@ -898,6 +943,7 @@ impl AssetCollection {
                 Region::from_vec(bundle.read_entry(index)?),
                 true,
                 version_hint.clone(),
+                None,
                 limits,
                 pending,
                 budget,
@@ -930,6 +976,7 @@ impl AssetCollection {
                 web.entry_region(index)?,
                 false,
                 input.unity_version_hint.clone(),
+                None,
                 limits,
                 pending,
                 budget,
@@ -960,6 +1007,7 @@ impl AssetCollection {
                 archive.read_entry(index)?,
                 true,
                 input.unity_version_hint.clone(),
+                None,
                 limits,
                 pending,
                 budget,
@@ -968,14 +1016,24 @@ impl AssetCollection {
         Ok(())
     }
 
-    fn load_resource_input(&mut self, input: PendingInput) -> Result<()> {
+    fn load_resource_input(
+        &mut self,
+        input: PendingInput,
+        settings: &RootLoadSettings<'_>,
+    ) -> Result<()> {
         self.resources.try_reserve(1).map_err(|error| {
             Error::invalid_data(format!("cannot grow loaded resource table: {error}"))
         })?;
+        let resource_index = self.resources.len();
         self.resources.push(LoadedResource {
             path: input.path.into_string(),
             region: input.region,
         });
+        if let Some(bounded) = settings.bounded {
+            bounded
+                .borrow_mut()
+                .record_resource(input.entry_ordinal, resource_index)?;
+        }
         Ok(())
     }
 
@@ -1043,7 +1101,15 @@ impl AssetCollection {
     /// construction pass. A failed index allocation or collection budget
     /// leaves Sprite decoding on its safe linear compatibility fallback.
     pub fn rebuild_sprite_atlas_index(&mut self, limits: AssetLoadLimits) -> Result<()> {
-        match SpriteAtlasIndex::build(self, &limits) {
+        self.rebuild_sprite_atlas_index_with(limits, IndexMiss::Fallback)
+    }
+
+    fn rebuild_sprite_atlas_index_with(
+        &mut self,
+        limits: AssetLoadLimits,
+        miss: IndexMiss,
+    ) -> Result<()> {
+        match SpriteAtlasIndex::build(self, &limits, miss) {
             Ok(index) => {
                 self.sprite_atlas_index = Some(index);
                 Ok(())
@@ -1111,9 +1177,12 @@ impl AssetCollection {
     }
 
     fn rebuild_object_metadata(&mut self, limits: &AssetLoadLimits) -> Result<()> {
+        // Every lookup below runs against the reference index rebuilt here
+        // from these exact tables, so its misses are final. A linear fallback
+        // per miss would make this pass quadratic in the object count.
         self.rebuild_reference_index(*limits)?;
         self.rebuild_resource_index(*limits)?;
-        self.rebuild_sprite_atlas_index(*limits)?;
+        self.rebuild_sprite_atlas_index_with(*limits, IndexMiss::Final)?;
         let mut metadata = ObjectMetadataBuilder::default();
         let mut pending_names = PendingObjectNames::default();
         let mut assignment_count = 0_usize;
@@ -1138,6 +1207,7 @@ impl AssetCollection {
                     metadata: &mut metadata,
                     assignment_count: &mut assignment_count,
                     index_budget: &mut index_budget,
+                    name_budget: &mut name_budget,
                 };
                 self.collect_container_object_metadata(
                     file_index,
@@ -1208,6 +1278,17 @@ impl AssetCollection {
             .file
             .read_asset_bundle_metadata(object_index, limits.container_metadata)?;
         if !bundle.name.is_empty() {
+            // A non-empty m_AssetBundleName replaces the already charged
+            // m_Name, so the retained replacement is charged too. When it is
+            // empty the effective name falls back to m_Name, which the name
+            // pass has already paid for and is not charged twice.
+            if bundle
+                .asset_bundle_name
+                .as_deref()
+                .is_some_and(|name| !name.is_empty())
+            {
+                state.name_budget.charge(bundle.name.len(), limits)?;
+            }
             state
                 .metadata
                 .entry_mut((file_index, object.path_id), state.index_budget, limits)?
@@ -1242,7 +1323,9 @@ impl AssetCollection {
             let key: Arc<str> = Arc::from(entry.key);
             for reference in references {
                 charge_container_assignment(state.assignment_count, limits)?;
-                if let Some(target) = self.resolve_object_reference(file_index, *reference) {
+                if let Some(target) =
+                    self.resolve_object_reference_with(file_index, *reference, IndexMiss::Final)
+                {
                     state
                         .metadata
                         .entry_mut(target, state.index_budget, limits)?
@@ -1265,7 +1348,9 @@ impl AssetCollection {
             .read_resource_manager_metadata(object_index, limits.container_metadata)?;
         for entry in manager.container {
             charge_container_assignment(state.assignment_count, limits)?;
-            if let Some(target) = self.resolve_object_reference(file_index, entry.asset) {
+            if let Some(target) =
+                self.resolve_object_reference_with(file_index, entry.asset, IndexMiss::Final)
+            {
                 state
                     .metadata
                     .entry_mut(target, state.index_budget, limits)?
@@ -1275,19 +1360,22 @@ impl AssetCollection {
         Ok(())
     }
 
-    fn resolve_object_reference(
+    fn resolve_object_reference_with(
         &self,
         source_file_index: usize,
         reference: ObjectReference,
+        miss: IndexMiss,
     ) -> Option<(usize, i64)> {
-        let (target_file_index, _) = self.resolve_object_location(source_file_index, reference)?;
+        let (target_file_index, _) =
+            self.resolve_object_location_with(source_file_index, reference, miss)?;
         Some((target_file_index, reference.path_id))
     }
 
-    fn resolve_object_location(
+    fn resolve_object_location_with(
         &self,
         source_file_index: usize,
         reference: ObjectReference,
+        miss: IndexMiss,
     ) -> Option<(usize, usize)> {
         if reference.is_null() {
             return None;
@@ -1300,15 +1388,24 @@ impl AssetCollection {
                 .file
                 .externals
                 .get(external_index)?;
-            self.serialized_file_index_by_portable_name(portable_file_name(&external.path))?
+            self.file_index_by_portable_name_with(portable_file_name(&external.path), miss)?
         };
-        let object_index = self.object_index_by_path_id(target_file_index, reference.path_id)?;
+        let object_index =
+            self.object_index_by_path_id_with(target_file_index, reference.path_id, || {}, miss)?;
         Some((target_file_index, object_index))
     }
 
     pub(crate) fn serialized_file_index_by_portable_name(
         &self,
         target_name: &str,
+    ) -> Option<usize> {
+        self.file_index_by_portable_name_with(target_name, IndexMiss::Fallback)
+    }
+
+    fn file_index_by_portable_name_with(
+        &self,
+        target_name: &str,
+        miss: IndexMiss,
     ) -> Option<usize> {
         if let Some(index) = &self.reference_index {
             let mut index_mismatch = false;
@@ -1328,6 +1425,12 @@ impl AssetCollection {
             {
                 return Some(file_index);
             }
+            if miss == IndexMiss::Final
+                && !index_mismatch
+                && index.files_by_portable_name.len() == self.serialized_files.len()
+            {
+                return None;
+            }
         }
         self.serialized_files.iter().position(|candidate| {
             portable_file_name(&candidate.path).eq_ignore_ascii_case(target_name)
@@ -1342,7 +1445,17 @@ impl AssetCollection {
         &self,
         file_index: usize,
         path_id: i64,
+        probe: impl FnMut(),
+    ) -> Option<usize> {
+        self.object_index_by_path_id_with(file_index, path_id, probe, IndexMiss::Fallback)
+    }
+
+    fn object_index_by_path_id_with(
+        &self,
+        file_index: usize,
+        path_id: i64,
         mut probe: impl FnMut(),
+        miss: IndexMiss,
     ) -> Option<usize> {
         if let Some(entries) = self
             .reference_index
@@ -1361,6 +1474,17 @@ impl AssetCollection {
                     .is_some_and(|object| object.path_id == path_id)
             {
                 return Some(entry.object_index);
+            }
+            if miss == IndexMiss::Final
+                && entries
+                    .get(start)
+                    .is_none_or(|entry| entry.path_id != path_id)
+                && self
+                    .serialized_files
+                    .get(file_index)
+                    .is_some_and(|loaded| loaded.file.objects.len() == entries.len())
+            {
+                return None;
             }
         }
         self.serialized_files
@@ -1387,6 +1511,14 @@ impl AssetCollection {
         self.resources
             .iter()
             .position(|resource| resource_path_matches(&resource.path, requested_path))
+    }
+
+    /// `SpriteAtlas` objects the current index left out because they could not
+    /// be read; zero when there is no index.
+    pub(crate) fn omitted_sprite_atlases(&self) -> usize {
+        self.sprite_atlas_index
+            .as_ref()
+            .map_or(0, |index| index.omitted)
     }
 
     pub(crate) fn indexed_sprite_atlas(
@@ -1523,7 +1655,11 @@ impl AssetReferenceIndex {
 }
 
 impl SpriteAtlasIndex {
-    fn build(collection: &AssetCollection, limits: &AssetLoadLimits) -> Result<Self> {
+    fn build(
+        collection: &AssetCollection,
+        limits: &AssetLoadLimits,
+        miss: IndexMiss,
+    ) -> Result<Self> {
         let atlas_object_count = Self::object_count(collection)?;
         let mut atlases = Vec::new();
         atlases
@@ -1533,6 +1669,7 @@ impl SpriteAtlasIndex {
             })?;
         let mut assignments = Vec::new();
         let mut retained_entries = 0_usize;
+        let mut omitted = 0_usize;
 
         for (file_index, loaded) in collection.serialized_files.iter().enumerate() {
             for (object_index, object) in loaded.file.objects.iter().enumerate() {
@@ -1544,11 +1681,12 @@ impl SpriteAtlasIndex {
                 else {
                     // Managed construction failures do not participate in
                     // AssetsManager.ProcessAssets either.
+                    omitted += 1;
                     continue;
                 };
 
                 let resolved_count =
-                    resolved_sprite_count(collection, file_index, &atlas.packed_sprites);
+                    resolved_sprite_count(collection, file_index, &atlas.packed_sprites, miss);
                 let next_entries = retained_entries
                     .checked_add(1)
                     .and_then(|count| count.checked_add(resolved_count))
@@ -1582,6 +1720,7 @@ impl SpriteAtlasIndex {
                     atlas_index,
                     atlas.packed_sprites,
                     &mut assignments,
+                    miss,
                 );
                 retained_entries = next_entries;
             }
@@ -1592,6 +1731,7 @@ impl SpriteAtlasIndex {
         Ok(Self {
             atlases,
             assignments,
+            omitted,
         })
     }
 
@@ -1647,12 +1787,13 @@ fn resolved_sprite_count(
     collection: &AssetCollection,
     source_file_index: usize,
     references: &[ObjectReference],
+    miss: IndexMiss,
 ) -> usize {
     references
         .iter()
         .filter(|reference| {
             collection
-                .resolve_object_location(source_file_index, **reference)
+                .resolve_object_location_with(source_file_index, **reference, miss)
                 .and_then(|(file_index, object_index)| {
                     collection
                         .serialized_files
@@ -1672,10 +1813,11 @@ fn append_resolved_sprite_assignments(
     atlas_index: usize,
     references: Vec<ObjectReference>,
     assignments: &mut Vec<SpriteAtlasAssignment>,
+    miss: IndexMiss,
 ) {
     for reference in references {
         let Some((file_index, object_index)) =
-            collection.resolve_object_location(source_file_index, reference)
+            collection.resolve_object_location_with(source_file_index, reference, miss)
         else {
             continue;
         };
@@ -1800,10 +1942,22 @@ struct ObjectMetadataIndexBudget {
     logical_bytes: usize,
 }
 
+/// What a lookup does when the reference index has no match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IndexMiss {
+    /// Scan linearly, for callers that may hold a stale or missing index.
+    Fallback,
+    /// Trust a clean miss. Only for the post-load indexing pass, which has
+    /// just rebuilt the index from these exact tables; a missing index or an
+    /// index that disagrees with the tables still falls back.
+    Final,
+}
+
 struct ContainerObjectMetadataBuildState<'a> {
     metadata: &'a mut ObjectMetadataBuilder,
     assignment_count: &'a mut usize,
     index_budget: &'a mut ObjectMetadataIndexBudget,
+    name_budget: &'a mut ObjectNameBudget,
 }
 
 impl ObjectMetadataBuilder {
@@ -2038,7 +2192,9 @@ impl PendingObjectNames {
         limits: &AssetLoadLimits,
     ) -> Result<()> {
         for (animator, game_object) in self.animator_game_objects {
-            let Some(target) = collection.resolve_object_reference(animator.0, game_object) else {
+            let Some(target) =
+                collection.resolve_object_reference_with(animator.0, game_object, IndexMiss::Final)
+            else {
                 continue;
             };
             let Some(name) = metadata
@@ -2058,7 +2214,9 @@ impl PendingObjectNames {
             {
                 continue;
             }
-            let Some(target) = collection.resolve_object_reference(behaviour.0, script) else {
+            let Some(target) =
+                collection.resolve_object_reference_with(behaviour.0, script, IndexMiss::Final)
+            else {
                 continue;
             };
             let Some(class_name) = self.mono_script_classes.get(&target) else {
@@ -2308,6 +2466,9 @@ struct PendingInput {
     region: Region,
     depth: usize,
     unity_version_hint: Option<crate::unity_version::UnityVersion>,
+    /// Position in the root `UnityFS` entry table this input was enqueued
+    /// from. Set only by the opt-in bounded snapshot load; `None` otherwise.
+    entry_ordinal: Option<usize>,
 }
 
 fn charge_pending_inputs(
@@ -3040,6 +3201,7 @@ mod tests {
         let index = SpriteAtlasIndex {
             atlases: Vec::new(),
             assignments,
+            omitted: 0,
         };
         let mut probes = 0_usize;
         for sprite_object_index in (0..ENTRY_COUNT).rev() {
@@ -3233,6 +3395,7 @@ mod tests {
             region: Region::from_bytes(b"root".to_vec()),
             depth: 0,
             unity_version_hint: None,
+            entry_ordinal: None,
         });
         charge_pending_inputs(&mut pending, 2, &mut budget, &limits).unwrap();
         assert_eq!(budget.discovered_files, 3);
@@ -3570,6 +3733,60 @@ mod tests {
             .unwrap();
         assert!(rebuilt.resource_index.is_some());
         assert_eq!(rebuilt.resource_index_by_path("NEW.RESS"), Some(0));
+    }
+
+    #[test]
+    fn post_load_index_misses_are_final_without_a_linear_scan() {
+        const COUNT: i64 = 1_024;
+        let objects: Vec<_> = (1..=COUNT)
+            .map(|path_id| (1, path_id, Vec::new()))
+            .collect();
+        let file = SerializedFile::open(Region::from_bytes(synthetic_v22_file(
+            "2022.3.62f1",
+            &objects,
+            &[],
+        )))
+        .unwrap();
+        let mut collection = AssetCollection::from_loaded_parts(
+            vec![LoadedSerializedFile {
+                path: "many.assets".to_owned(),
+                file,
+            }],
+            Vec::new(),
+        );
+        let probes = |collection: &AssetCollection, path_id: i64, miss: super::IndexMiss| {
+            let mut count = 0_usize;
+            let found = collection.object_index_by_path_id_with(0, path_id, || count += 1, miss);
+            (found, count)
+        };
+
+        // Without an index even a final lookup must scan, and still finds hits.
+        let (found, count) = probes(&collection, COUNT + 1, super::IndexMiss::Final);
+        assert_eq!((found, count), (None, 1_024));
+
+        collection
+            .rebuild_reference_index(AssetLoadLimits::default())
+            .unwrap();
+        let (found, fallback) = probes(&collection, COUNT + 1, super::IndexMiss::Fallback);
+        assert_eq!(found, None);
+        assert!(
+            fallback > 1_024,
+            "the compatibility fallback scans: {fallback}"
+        );
+        let (found, last) = probes(&collection, COUNT + 1, super::IndexMiss::Final);
+        assert_eq!(found, None);
+        assert!(last <= 11, "a final miss is one binary search: {last}");
+        let (found, _) = probes(&collection, 512, super::IndexMiss::Final);
+        assert_eq!(found, Some(511));
+
+        assert_eq!(
+            collection.file_index_by_portable_name_with("missing.assets", super::IndexMiss::Final),
+            None
+        );
+        assert_eq!(
+            collection.file_index_by_portable_name_with("MANY.assets", super::IndexMiss::Final),
+            Some(0)
+        );
     }
 
     #[test]
@@ -3997,6 +4214,43 @@ mod tests {
             .resolve_object_metadata(AssetLoadLimits::default())
             .unwrap();
         assert!(collection.object_metadata(0, 1).is_none());
+    }
+
+    #[test]
+    fn asset_bundle_names_are_charged_once_whichever_name_is_retained() {
+        let smallest_name_budget = |asset_bundle_name: &str| {
+            let file = SerializedFile::open(Region::from_bytes(synthetic_v22_file(
+                "2022.3.62f1",
+                &[(142, 100, asset_bundle_object_named(asset_bundle_name))],
+                &[],
+            )))
+            .unwrap();
+            let collection = AssetCollection::from_loaded_parts(
+                vec![LoadedSerializedFile {
+                    path: "bundle.assets".to_owned(),
+                    file,
+                }],
+                Vec::new(),
+            );
+            (0..64)
+                .find(|bytes| {
+                    let mut candidate = collection.clone();
+                    candidate
+                        .resolve_object_metadata(AssetLoadLimits {
+                            maximum_total_object_name_bytes: *bytes,
+                            ..AssetLoadLimits::default()
+                        })
+                        .is_ok()
+                })
+                .unwrap()
+        };
+        // An empty m_AssetBundleName falls back to the charged m_Name.
+        assert_eq!(smallest_name_budget(""), "root".len());
+        // A replacing m_AssetBundleName is retained and charged as well.
+        assert_eq!(
+            smallest_name_budget("bundle-name"),
+            "root".len() + "bundle-name".len()
+        );
     }
 
     #[test]
@@ -4599,7 +4853,13 @@ mod tests {
         bytes
     }
 
-    fn asset_bundle_object() -> Vec<u8> {
+    pub(super) fn asset_bundle_object() -> Vec<u8> {
+        asset_bundle_object_named("bundle-name")
+    }
+
+    /// The `AssetBundle` fixture with `m_Name = "root"` and the given
+    /// `m_AssetBundleName`.
+    fn asset_bundle_object_named(asset_bundle_name: &str) -> Vec<u8> {
         let mut object = Vec::new();
         push_aligned_string(&mut object, "root");
         push_i32(&mut object, 2);
@@ -4618,13 +4878,13 @@ mod tests {
         push_i32(&mut object, 0);
         push_pptr(&mut object, 0, 0);
         object.extend_from_slice(&0_u32.to_le_bytes());
-        push_aligned_string(&mut object, "bundle-name");
+        push_aligned_string(&mut object, asset_bundle_name);
         push_i32(&mut object, 0);
         object.push(0);
         object
     }
 
-    fn resource_manager_object() -> Vec<u8> {
+    pub(super) fn resource_manager_object() -> Vec<u8> {
         let mut object = Vec::new();
         push_i32(&mut object, 2);
         push_aligned_string(&mut object, "resource/local");
@@ -4634,7 +4894,7 @@ mod tests {
         object
     }
 
-    fn synthetic_v22_file(
+    pub(super) fn synthetic_v22_file(
         unity_version: &str,
         objects: &[(i32, i64, Vec<u8>)],
         externals: &[&str],
@@ -4704,16 +4964,16 @@ mod tests {
         bytes
     }
 
-    fn push_i32(output: &mut Vec<u8>, value: i32) {
+    pub(super) fn push_i32(output: &mut Vec<u8>, value: i32) {
         output.extend_from_slice(&value.to_le_bytes());
     }
 
-    fn push_pptr(output: &mut Vec<u8>, file_id: i32, path_id: i64) {
+    pub(super) fn push_pptr(output: &mut Vec<u8>, file_id: i32, path_id: i64) {
         push_i32(output, file_id);
         output.extend_from_slice(&path_id.to_le_bytes());
     }
 
-    fn push_aligned_string(output: &mut Vec<u8>, value: &str) {
+    pub(super) fn push_aligned_string(output: &mut Vec<u8>, value: &str) {
         push_i32(output, i32::try_from(value.len()).unwrap());
         output.extend_from_slice(value.as_bytes());
         while !output.len().is_multiple_of(4) {
@@ -4749,7 +5009,7 @@ mod tests {
         (4 + value.len()).div_ceil(4) * 4
     }
 
-    fn align_with_base(output: &mut Vec<u8>, base: usize, alignment: usize) {
+    pub(super) fn align_with_base(output: &mut Vec<u8>, base: usize, alignment: usize) {
         while !(base + output.len()).is_multiple_of(alignment) {
             output.push(0);
         }

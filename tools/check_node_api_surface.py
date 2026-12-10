@@ -19,9 +19,13 @@ from pathlib import Path
 
 import check_python_api_surface
 
-
 ROOT = Path(__file__).resolve().parents[1]
 CORE_STUDIO = ROOT / "crates/unity-rs-core/src/studio.rs"
+CORE_AUDIT_SOURCE = ROOT / "crates/unity-rs-core/src/unityfs_audit.rs"
+CORE_BUNDLE_SOURCE = ROOT / "crates/unity-rs-core/src/bundle.rs"
+CORE_SNAPSHOT_SOURCE = ROOT / "crates/unity-rs-core/src/loader/unityfs_snapshot.rs"
+CORE_LIB_SOURCE = ROOT / "crates/unity-rs-core/src/lib.rs"
+CORE_LOADER_SOURCE = ROOT / "crates/unity-rs-core/src/loader.rs"
 NODE_RUST = ROOT / "crates/unity-rs-node/src/lib.rs"
 DECLARATIONS = ROOT / "crates/unity-rs-node/index.d.ts"
 CONSUMER = ROOT / "crates/unity-rs-node/tests/types.ts"
@@ -172,6 +176,63 @@ INTENTIONAL_RUST_ONLY = {
         "ordered serialized-file metadata currently exposed as bounded Python "
         "page; Node binding not part of this additive change"
     ),
+}
+
+# Keep the evidence-only API on the Core Rust surface until a separate
+# application schema and consumer policy explicitly handle unknowns and reject
+# completeness claims. No Node copies or production wiring are introduced.
+CORE_AUDIT_RUST_ONLY_DISPOSITION = {
+    "unityfs_audit::audit_unityfs_v8_snapshot": (
+        "owned-snapshot forensic observation only; intentionally not wired to Node"
+    ),
+    "unityfs_audit::UnityFsAuditLimits": "Rust-only bounded observer configuration",
+    "unityfs_audit::AuditByteDomain": "Rust-only observation coordinate metadata",
+    "unityfs_audit::AuditReasonCode": "Rust-only explicit unknown and error classifications",
+    "unityfs_audit::AuditFinding": "Rust-only bounded evidence report rows",
+    "unityfs_audit::AuditObjectIdentity": "Rust-only serialized object-table observations",
+    "unityfs_audit::SerializedV22Observation": "Rust-only v22 candidate observations",
+    "unityfs_audit::UnityFsAuditReport": "Rust-only report with no completeness assertion",
+}
+CORE_AUDIT_BUNDLE_RUST_ONLY_DISPOSITION = {
+    "bundle::BlocksInfoObservation": "Rust-only exact known-field consumption observation",
+}
+
+
+# The bounded owned-snapshot loader is a Rust-only Core entry point. Its
+# companion mapping describes one immutable collection by position and
+# explicitly does not prove resource, external, or AnimationClip coverage, so
+# binding it before an application schema and evidence rules are reviewed would
+# invite callers to read the mapping as completeness. Associated items are
+# keyed by their owning type, so a same-name item on another type needs its
+# own row.
+CORE_SNAPSHOT_RUST_ONLY_DISPOSITION = {
+    "unityfs_snapshot::UnityFsRuntimeBudget": (
+        "Rust-only fail-closed runtime budget; defaults equal the audit limits"
+    ),
+    "unityfs_snapshot::UnityFsRuntimeOptions": "Rust-only bounded snapshot load options",
+    "unityfs_snapshot::UnityFsBudgetCategory": "Rust-only exhausted-budget classification",
+    "unityfs_snapshot::UnityFsUnsupportedInput": (
+        "Rust-only explicit refusal of nested, wrapped and non-v8 inputs"
+    ),
+    "unityfs_snapshot::UnityFsSnapshotError": "Rust-only typed snapshot load failure",
+    "unityfs_snapshot::UnityFsEntryDisposition": (
+        "Rust-only position the real loader gave one root entry"
+    ),
+    "unityfs_snapshot::UnityFsLoadedEntry": "Rust-only root entry ordinal to table position row",
+    "unityfs_snapshot::UnityFsRuntimeUsage": "Rust-only budget consumption for calibration",
+    "unityfs_snapshot::UnityFsSnapshotLoad": (
+        "Rust-only immutable collection plus companion mapping with no completeness claim"
+    ),
+    "unityfs_snapshot::AssetCollection::load_unityfs_v8_snapshot": (
+        "AssetCollection constructor for one owned snapshot; intentionally not wired to Node"
+    ),
+    "unityfs_snapshot::UnityFsSnapshotLoad::collection": "UnityFsSnapshotLoad accessor to the shared collection",
+    "unityfs_snapshot::UnityFsSnapshotLoad::entries": "UnityFsSnapshotLoad accessor to the entry mapping",
+    "unityfs_snapshot::UnityFsSnapshotLoad::file_index_for_entry": "UnityFsSnapshotLoad ordinal to file_index lookup",
+    "unityfs_snapshot::UnityFsSnapshotLoad::entry_ordinal_for_file": "UnityFsSnapshotLoad file_index to ordinal lookup",
+    "unityfs_snapshot::UnityFsSnapshotLoad::snapshot_sha256": "UnityFsSnapshotLoad verified digest accessor",
+    "unityfs_snapshot::UnityFsSnapshotLoad::snapshot_bytes": "UnityFsSnapshotLoad owned snapshot size accessor",
+    "unityfs_snapshot::UnityFsSnapshotLoad::usage": "UnityFsSnapshotLoad budget consumption accessor",
 }
 
 MAPPED_OBJECTS = ("FileInfo", "ObjectInfo", "ResourceInfo")
@@ -452,6 +513,19 @@ def main() -> None:
             rust_source,
             declaration_source,
         )
+        audit_apis = check_python_api_surface.validate_audit_api_disposition(
+            CORE_AUDIT_SOURCE.read_text(encoding="utf-8"),
+            CORE_BUNDLE_SOURCE.read_text(encoding="utf-8"),
+            CORE_LIB_SOURCE.read_text(encoding="utf-8"),
+            CORE_AUDIT_RUST_ONLY_DISPOSITION,
+            CORE_AUDIT_BUNDLE_RUST_ONLY_DISPOSITION,
+        )
+        snapshot_apis = check_python_api_surface.validate_snapshot_api_disposition(
+            CORE_SNAPSHOT_SOURCE.read_text(encoding="utf-8"),
+            CORE_LOADER_SOURCE.read_text(encoding="utf-8"),
+            CORE_LIB_SOURCE.read_text(encoding="utf-8"),
+            CORE_SNAPSHOT_RUST_ONLY_DISPOSITION,
+        )
         validate_surface(
             declaration_source,
             CONSUMER.read_text(encoding="utf-8"),
@@ -461,7 +535,9 @@ def main() -> None:
     print(
         "Node API surface audit passed "
         f"({methods} methods, {properties} properties; "
-        f"{core_methods} Core methods classified, {rust_only} Rust-only)"
+        f"{core_methods} Core methods classified, {rust_only} Rust-only; "
+        f"{audit_apis} evidence-only Core audit APIs and "
+        f"{snapshot_apis} bounded snapshot-loader APIs intentionally Rust-only)"
     )
 
 
