@@ -608,7 +608,7 @@ impl PySpriteSettings {
 }
 
 /// Caller-configurable budgets for metadata-only `Sprite` parsing.
-#[pyclass(name = "SpriteMetadataLimits", frozen, skip_from_py_object)]
+#[pyclass(name = "SpriteMetadataLimits", frozen)]
 #[derive(Debug, Clone, Copy)]
 struct PySpriteMetadataLimits {
     entries: usize,
@@ -1093,7 +1093,7 @@ struct PyAvatar {
 }
 
 /// A trusted, complete Unity object tree for one managed script type.
-#[pyclass(name = "MonoBehaviourSchema", frozen, skip_from_py_object)]
+#[pyclass(name = "MonoBehaviourSchema", frozen)]
 #[derive(Debug)]
 struct PyMonoBehaviourSchema {
     assembly_name: String,
@@ -1209,7 +1209,7 @@ impl PyMonoBehaviourSchema {
 }
 
 /// A reusable collection of trusted, complete managed object schemas.
-#[pyclass(name = "MonoBehaviourSchemas", frozen, skip_from_py_object)]
+#[pyclass(name = "MonoBehaviourSchemas", frozen)]
 #[derive(Debug)]
 struct PyMonoBehaviourSchemas {
     schema_count: usize,
@@ -1430,7 +1430,7 @@ struct PyCubismClipMotion {
     json: Vec<u8>,
 }
 
-#[pyclass(name = "CubismMotionTargets", frozen, get_all, skip_from_py_object)]
+#[pyclass(name = "CubismMotionTargets", frozen, get_all)]
 #[derive(Debug, Clone)]
 struct PyCubismMotionTargets {
     parameters: Vec<String>,
@@ -1541,7 +1541,7 @@ impl PyCubismExpression {
     }
 }
 
-#[pyclass(name = "SceneNode", frozen, get_all, skip_from_py_object)]
+#[pyclass(name = "SceneNode", frozen, get_all)]
 #[derive(Debug, Clone)]
 struct PySceneNode {
     file_index: usize,
@@ -1559,7 +1559,7 @@ struct PySceneNode {
 }
 
 /// Caller-configurable collection-wide scene assembly budgets.
-#[pyclass(name = "SceneLimits", frozen, skip_from_py_object)]
+#[pyclass(name = "SceneLimits", frozen)]
 #[derive(Debug, Clone, Copy)]
 struct PySceneLimits {
     game_objects: usize,
@@ -1656,7 +1656,7 @@ impl From<PySceneLimits> for SceneHierarchyLimits {
 }
 
 /// Caller-configurable budgets for textures returned beside a model.
-#[pyclass(name = "ModelTextureLimits", frozen, skip_from_py_object)]
+#[pyclass(name = "ModelTextureLimits", frozen)]
 #[derive(Debug, Clone, Copy)]
 struct PyModelTextureLimits {
     texture_references: usize,
@@ -1747,7 +1747,7 @@ impl From<PyModelTextureLimits> for SceneTextureLimits {
     }
 }
 
-#[pyclass(name = "FbxCandidate", frozen, get_all, skip_from_py_object)]
+#[pyclass(name = "FbxCandidate", frozen, get_all)]
 #[derive(Debug, Clone)]
 struct PyFbxCandidate {
     file_index: usize,
@@ -2044,7 +2044,7 @@ struct PyExportReport {
     unsupported: Vec<String>,
 }
 
-#[pyclass(name = "ExtractionLimits", frozen, skip_from_py_object)]
+#[pyclass(name = "ExtractionLimits", frozen)]
 #[derive(Debug, Clone, Copy)]
 struct PyExtractionLimits {
     input_files: usize,
@@ -2224,7 +2224,7 @@ impl From<PyExtractionLimits> for ExtractionLimits {
     }
 }
 
-#[pyclass(name = "ExportLimits", frozen, skip_from_py_object)]
+#[pyclass(name = "ExportLimits", frozen)]
 #[derive(Debug, Clone, Copy)]
 struct PyExportLimits {
     objects: usize,
