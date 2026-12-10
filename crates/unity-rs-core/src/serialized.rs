@@ -241,6 +241,39 @@ pub struct SerializedFile {
     pub strict_unity_versions: bool,
 }
 
+/// Why an object table was refused under a caller-supplied object budget.
+/// The declared rows were charged against the shared budget either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ObjectTableDenial {
+    /// The table declares more rows than the per-entry ceiling allows; the
+    /// shared budget still covered them.
+    PerEntry { declared: usize, limit: usize },
+    /// The table declares more rows than the shared budget had left.
+    Shared { declared: usize, remaining: usize },
+}
+
+impl std::fmt::Display for ObjectTableDenial {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PerEntry { declared, limit } => write!(
+                formatter,
+                "serialized object table declares {declared} rows; the per-entry ceiling is {limit}"
+            ),
+            Self::Shared {
+                declared,
+                remaining,
+            } => write!(
+                formatter,
+                "serialized object table declares {declared} rows; the shared object budget has {remaining} left"
+            ),
+        }
+    }
+}
+
+/// The result of an open under an object budget: the parsed value, or the
+/// object-table denial that stopped it.
+pub(crate) type ObjectBudgeted<T> = std::result::Result<T, ObjectTableDenial>;
+
 pub(crate) struct SerializedFileObservation {
     pub(crate) file: SerializedFile,
     pub(crate) metadata_known_bytes_consumed: u64,
@@ -646,14 +679,26 @@ fn read_serialized_objects(
     reject_duplicates: bool,
     remaining_observed_objects: Option<&mut usize>,
     budget: &SerializedParseBudget,
-) -> Result<Option<Vec<ObjectInfo>>> {
+) -> Result<ObjectBudgeted<Vec<ObjectInfo>>> {
     let minimum_record_size = minimum_object_info_size(header.version, big_id_enabled);
     let count = if let Some(remaining) = remaining_observed_objects {
         let count = checked_length(reader.read_i32()?, "serialized object")?;
-        let charged = count.min(*remaining);
+        let available = *remaining;
+        let charged = count.min(available);
         *remaining -= charged;
-        if charged != count || count > limits.maximum_objects {
-            return Ok(None);
+        // A shared shortfall names the shared budget even when the per-entry
+        // ceiling is also exceeded: raising only the latter cannot help.
+        if charged != count {
+            return Ok(Err(ObjectTableDenial::Shared {
+                declared: count,
+                remaining: available,
+            }));
+        }
+        if count > limits.maximum_objects {
+            return Ok(Err(ObjectTableDenial::PerEntry {
+                declared: count,
+                limit: limits.maximum_objects,
+            }));
         }
         let required = u64::try_from(count)
             .map_err(|_| Error::invalid_data("serialized object count does not fit u64"))?
@@ -688,7 +733,7 @@ fn read_serialized_objects(
     if reject_duplicates {
         reject_duplicate_path_ids(&objects)?;
     }
-    Ok(Some(objects))
+    Ok(Ok(objects))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -962,8 +1007,10 @@ impl SerializedFile {
             |observation| {
                 observation
                     .map(|observation| observation.file)
-                    .ok_or_else(|| {
-                        Error::invalid_data("legacy serialized open exhausted an audit budget")
+                    .map_err(|denial| {
+                        Error::invalid_data(format!(
+                            "legacy serialized open exhausted an audit budget: {denial}"
+                        ))
                     })
             },
         )
@@ -979,7 +1026,7 @@ impl SerializedFile {
         options: SerializedOpenOptions,
         remaining_objects: &mut usize,
         observation_budget: SerializedObservationBudget,
-    ) -> Result<Option<SerializedFileObservation>> {
+    ) -> Result<ObjectBudgeted<SerializedFileObservation>> {
         Self::open_with_options_internal(
             region,
             options,
@@ -995,14 +1042,14 @@ impl SerializedFile {
     /// exactly as [`Self::open_with_options`] rejects them, so a file this
     /// accepts is a file the default loader would also accept. The shared
     /// budget is charged before each bounded read and is never refunded.
-    /// `Ok(None)` means the shared object-table budget or the per-file object
-    /// ceiling was exhausted; the caller must fail closed.
+    /// `Ok(Err(_))` names the object budget that refused the table, the
+    /// shared one or the per-file ceiling; the caller must fail closed.
     pub(crate) fn open_with_shared_budget(
         region: Region,
         options: SerializedOpenOptions,
         remaining_objects: &mut usize,
         observation_budget: SerializedObservationBudget,
-    ) -> Result<Option<Self>> {
+    ) -> Result<ObjectBudgeted<Self>> {
         Self::open_with_options_internal(
             region,
             options,
@@ -1022,7 +1069,7 @@ impl SerializedFile {
         reject_duplicate_path_ids: bool,
         remaining_observed_objects: Option<&mut usize>,
         observation_budget: Option<SerializedObservationBudget>,
-    ) -> Result<Option<SerializedFileObservation>> {
+    ) -> Result<ObjectBudgeted<SerializedFileObservation>> {
         let SerializedOpenOptions {
             limits,
             unity_version_override,
@@ -1046,7 +1093,7 @@ impl SerializedFile {
             &mut metadata.budget,
         )?;
         let big_id_enabled = read_big_id_enabled(&mut metadata.reader, metadata.header.version)?;
-        let Some(objects) = read_serialized_objects(
+        let objects = match read_serialized_objects(
             &mut metadata.reader,
             &metadata.header,
             metadata.metadata_start,
@@ -1057,9 +1104,9 @@ impl SerializedFile {
             reject_duplicate_path_ids,
             remaining_observed_objects,
             &metadata.budget,
-        )?
-        else {
-            return Ok(None);
+        )? {
+            Ok(objects) => objects,
+            Err(denial) => return Ok(Err(denial)),
         };
         let script_types = read_script_types(
             &mut metadata.reader,
@@ -1091,7 +1138,7 @@ impl SerializedFile {
         let metadata_declared_bytes = metadata.reader.len()?;
         consume_metadata_tail(&mut metadata.reader)?;
 
-        Ok(Some(SerializedFileObservation {
+        Ok(Ok(SerializedFileObservation {
             file: Self {
                 region,
                 header: metadata.header,
@@ -1917,9 +1964,13 @@ fn resolve_type_tree_string_for_parse(
     budget: &mut SerializedParseBudget,
     maximum_string_bytes: usize,
 ) -> Result<String> {
-    let (output_upper_bound, scratch_bytes) =
-        type_tree_string_allocation_bounds(buffer, value, maximum_string_bytes)?;
-    reserve_string_work(budget, limits, output_upper_bound, scratch_bytes, true)?;
+    // Only an observation ledger charges the conservative reservation, so an
+    // ordinary parse skips the extra scan and sizing of the string.
+    if budget.observation.is_some() {
+        let (output_upper_bound, scratch_bytes) =
+            type_tree_string_allocation_bounds(buffer, value, maximum_string_bytes)?;
+        reserve_string_work(budget, limits, output_upper_bound, scratch_bytes, true)?;
+    }
     let value = resolve_type_tree_string(buffer, value, maximum_string_bytes)?;
     charge_materialized_metadata_string(value.len(), limits, budget)?;
     charge_type_tree_string_budget(value.len(), limits, budget)?;
@@ -3406,7 +3457,7 @@ mod tests {
             remaining_objects,
             budget.clone(),
         )?;
-        Ok(observation.is_some())
+        Ok(observation.is_ok())
     }
 
     fn observation_parse_limits() -> SerializedParseLimits {

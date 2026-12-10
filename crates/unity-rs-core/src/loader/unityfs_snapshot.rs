@@ -41,15 +41,17 @@ use super::{
     RootLoadSettings, detect_region,
 };
 use crate::bundle::{
-    AuditBlockBudget, BlockDecodeCache, BundleHeader, BundleParseLimits, UnityFsBundle,
+    AuditBlockBudget, BlockDecodeCache, BundleHeader, BundleParseLimits, CompressionType,
+    UnityFsBundle,
 };
 use crate::endian::{Endian, EndianReader};
-use crate::file_type::{FileDetection, FileType};
+use crate::file_type::{FileDetection, FileType, HEADER_SCAN_LENGTH, embedded_unity_fs_v8_offset};
 use crate::serialized::{
     SerializedFile, SerializedObservationBudget, SerializedObservationLimits, SerializedOpenOptions,
 };
 use crate::sha256::sha256;
 use crate::source::Region;
+use crate::unity_cn::ARCHIVE_ENCRYPTED_FLAG;
 use crate::unityfs_audit::{UnityFsAuditLimits, observation_serialized_limits};
 use crate::{Error, Result};
 
@@ -495,6 +497,10 @@ pub struct UnityFsRuntimeUsage {
     pub serialized_metadata_bytes: u64,
     /// Conservative serialized-parser allocation reservation (not RSS).
     pub serialized_parser_allocation_bytes: u64,
+    /// `SpriteAtlas` objects left out of the atlas index because they could
+    /// not be read. Like the ordinary loader, the load still succeeds; those
+    /// atlases resolve no packed Sprites.
+    pub omitted_sprite_atlases: usize,
 }
 
 /// An immutable bounded load: the collection together with the mapping that
@@ -651,7 +657,11 @@ impl BoundedLoadState {
             max_path_length: DEFAULT_MAXIMUM_LOAD_PATH_BYTES.min(defaults.max_path_length),
             max_entry_read_size: self.budget.maximum_entry_bytes,
             max_compressed_block_size: self.budget.maximum_snapshot_bytes,
-            max_uncompressed_block_size: self.budget.maximum_uncompressed_bundle_bytes,
+            // A fixed structural ceiling per block. The caller's lower
+            // aggregate limit is applied in `begin_bundle`, so a bundle over
+            // it reports `UncompressedBundleBytes` whatever its block layout.
+            max_uncompressed_block_size: UnityFsRuntimeBudget::default()
+                .maximum_uncompressed_bundle_bytes,
             ..defaults
         }
     }
@@ -668,7 +678,18 @@ impl BoundedLoadState {
             (0, file_type) => {
                 Err(self.reject(UnityFsUnsupportedInput::WrappedOrEmbeddedRoot { file_type }))
             }
-            (_, FileType::AssetsFile | FileType::ResourceFile) => Ok(()),
+            (_, FileType::AssetsFile | FileType::ResourceFile) => {
+                // Ordinary detection does not recognize a v8 bundle embedded
+                // after a prefix, so the same bundle that is refused at
+                // offset zero would otherwise load as a flat entry.
+                if hides_embedded_v8_bundle(&input.region)? {
+                    return Err(self.reject(UnityFsUnsupportedInput::NestedContainer {
+                        entry_ordinal: input.entry_ordinal,
+                        file_type: FileType::BundleFile,
+                    }));
+                }
+                Ok(())
+            }
             (_, file_type) => Err(self.reject(UnityFsUnsupportedInput::NestedContainer {
                 entry_ordinal: input.entry_ordinal,
                 file_type,
@@ -676,14 +697,15 @@ impl BoundedLoadState {
         }
     }
 
-    /// Checks the declared block stream against the budget and prepares one
-    /// unplaced slot per root entry.
+    /// Checks the storage table and the declared block stream against the
+    /// budget, then prepares one unplaced slot per root entry.
     pub(super) fn begin_bundle(&mut self, bundle: &UnityFsBundle) -> Result<()> {
         if !self.slots.is_empty() {
             return Err(Error::invalid_data(
                 "bounded UnityFS load saw more than one root entry table",
             ));
         }
+        check_storage_blocks(bundle)?;
         let uncompressed_bytes = bundle.blocks.last().map_or(Ok(0_u64), |block| {
             block
                 .uncompressed_offset
@@ -767,12 +789,10 @@ impl BoundedLoadState {
             &mut self.remaining_objects,
             self.serialized_budget.clone(),
         ) {
-            Ok(Some(file)) => Ok(file),
-            Ok(None) => Err(self.exhaust(
-                UnityFsBudgetCategory::Objects,
-                "serialized object table exceeds the per-entry or remaining shared object budget"
-                    .to_owned(),
-            )),
+            Ok(Ok(file)) => Ok(file),
+            Ok(Err(denial)) => {
+                Err(self.exhaust(UnityFsBudgetCategory::Objects, denial.to_string()))
+            }
             Err(error) => {
                 if let Some((label, used, limit)) = self.serialized_budget.exceeded() {
                     Err(self.exhaust(
@@ -876,6 +896,7 @@ impl BoundedLoadState {
             block_checks: self.budget.maximum_block_checks.saturating_sub(checks),
             serialized_metadata_bytes: self.serialized_budget.metadata_bytes_used(),
             serialized_parser_allocation_bytes: self.serialized_budget.allocation_bytes_used(),
+            omitted_sprite_atlases: 0,
         }
     }
 
@@ -913,6 +934,50 @@ impl BoundedLoadState {
     }
 }
 
+/// Whether the detection window of `region` holds an embedded, well-formed
+/// `UnityFS` v8 header after byte zero.
+fn hides_embedded_v8_bundle(region: &Region) -> Result<bool> {
+    let window = u64::try_from(HEADER_SCAN_LENGTH)
+        .map_err(|_| Error::invalid_data("detection window does not fit in u64"))?;
+    let length = usize::try_from(region.len().min(window))
+        .map_err(|_| Error::invalid_data("detection window does not fit in usize"))?;
+    let mut header = vec![0; length];
+    region.read_exact_at(0, &mut header)?;
+    Ok(embedded_unity_fs_v8_offset(&header, region.len()).is_some())
+}
+
+/// Refuses a storage table this path could not read in full, before any
+/// entry is materialized. Entry reads visit only the blocks they intersect,
+/// so a block that no entry covers would otherwise never be checked. This
+/// path has no Oodle decoder and no `UnityCN` key: an Oodle, LZHAM or
+/// unknown block, or a compressed block carrying the `UnityCN` encryption
+/// marker, is refused rather than skipped or decoded without its key.
+fn check_storage_blocks(bundle: &UnityFsBundle) -> Result<()> {
+    for (index, block) in bundle.blocks.iter().enumerate() {
+        match block.compression {
+            CompressionType::None => {}
+            CompressionType::Lz4
+            | CompressionType::Lz4Hc
+            | CompressionType::Lzma
+            | CompressionType::Zstd => {
+                if u32::from(block.flags) & ARCHIVE_ENCRYPTED_FLAG != 0 {
+                    return Err(Error::unsupported(format!(
+                        "bounded UnityFS snapshot load: storage block {index} is marked \
+                         UnityCN-encrypted and this path has no key"
+                    )));
+                }
+            }
+            compression => {
+                return Err(Error::unsupported(format!(
+                    "bounded UnityFS snapshot load: storage block {index} uses \
+                     {compression:?}, which this path cannot decode"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl AssetCollection {
     /// Loads one owned, immutable `UnityFS` v8 root snapshot under a
     /// fail-closed [`UnityFsRuntimeBudget`] and returns the collection with the
@@ -927,6 +992,11 @@ impl AssetCollection {
     /// opaque resources is accepted. Nested or wrapped containers are refused
     /// with [`UnityFsSnapshotError::UnsupportedInput`]. Any failure, including
     /// a budget, discards everything loaded so far.
+    ///
+    /// One deliberate exception matches the ordinary loader and the managed
+    /// reader: a `SpriteAtlas` object that cannot be read is left out of the
+    /// atlas index instead of failing the load. The count is reported in
+    /// [`UnityFsRuntimeUsage::omitted_sprite_atlases`].
     ///
     /// The ordinary `load*` functions are unchanged and neither take nor
     /// reveal this mapping.
@@ -1008,13 +1078,19 @@ impl AssetCollection {
         })();
         let state = state.into_inner();
         match result {
-            Ok((collection, entries)) => Ok(UnityFsSnapshotLoad {
-                collection,
-                entries,
-                snapshot_sha256: actual_sha256,
-                snapshot_bytes,
-                usage: state.usage(),
-            }),
+            Ok((collection, entries)) => {
+                let usage = UnityFsRuntimeUsage {
+                    omitted_sprite_atlases: collection.omitted_sprite_atlases(),
+                    ..state.usage()
+                };
+                Ok(UnityFsSnapshotLoad {
+                    collection,
+                    entries,
+                    snapshot_sha256: actual_sha256,
+                    snapshot_bytes,
+                    usage,
+                })
+            }
             Err(error) => Err(state.classify(error)),
         }
     }
@@ -1141,6 +1217,28 @@ mod tests {
         }
         blocks_info.extend_from_slice(&i32::try_from(parts.len()).unwrap().to_be_bytes());
         blocks_info.extend_from_slice(&directory);
+        finish_bundle(&blocks_info, &stream)
+    }
+
+    /// A bundle whose storage blocks are `(stored bytes, block flags)` and
+    /// whose single entry covers only the first block, so every later block
+    /// is never read by an entry. Declared sizes equal the stored sizes.
+    fn bundle_with_unread_blocks(blocks: &[(Vec<u8>, u16)]) -> Vec<u8> {
+        let mut blocks_info = vec![0x33; 16];
+        blocks_info.extend_from_slice(&i32::try_from(blocks.len()).unwrap().to_be_bytes());
+        let mut stream = Vec::new();
+        for (bytes, flags) in blocks {
+            let size = u32::try_from(bytes.len()).unwrap().to_be_bytes();
+            blocks_info.extend_from_slice(&size);
+            blocks_info.extend_from_slice(&size);
+            blocks_info.extend_from_slice(&flags.to_be_bytes());
+            stream.extend_from_slice(bytes);
+        }
+        blocks_info.extend_from_slice(&1_i32.to_be_bytes());
+        blocks_info.extend_from_slice(&0_u64.to_be_bytes());
+        blocks_info.extend_from_slice(&u64::try_from(blocks[0].0.len()).unwrap().to_be_bytes());
+        blocks_info.extend_from_slice(&0_u32.to_be_bytes());
+        blocks_info.extend_from_slice(b"blob.resS\0");
         finish_bundle(&blocks_info, &stream)
     }
 
@@ -1501,6 +1599,49 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_v8_bundle_hidden_behind_an_opaque_prefix() {
+        let inner = unityfs_v8_entries(&[("inner.assets", &serialized(&[1], 8))], &[]);
+        let mut prefixed = b"opaque prefix ".to_vec();
+        prefixed.extend_from_slice(&inner);
+        // Ordinary detection still sees an opaque resource here.
+        assert_eq!(
+            crate::file_type::detect_file_type(&prefixed, u64::try_from(prefixed.len()).unwrap())
+                .file_type,
+            FileType::ResourceFile
+        );
+        let bundle = unityfs_v8_entries(
+            &[
+                ("ok.assets", &serialized(&[1], 8)),
+                ("hidden.bin", &prefixed),
+            ],
+            &[],
+        );
+        match load_with(&bundle, |_| {}).unwrap_err() {
+            UnityFsSnapshotError::UnsupportedInput(reason) => assert_eq!(
+                reason,
+                UnityFsUnsupportedInput::NestedContainer {
+                    entry_ordinal: Some(1),
+                    file_type: FileType::BundleFile,
+                }
+            ),
+            other => panic!("expected a nested bundle, got {other}"),
+        }
+
+        // An opaque resource next to it still loads as a resource.
+        let bundle = unityfs_v8_entries(
+            &[
+                ("ok.assets", &serialized(&[1], 8)),
+                ("blob.resS", &resource(64)),
+            ],
+            &[],
+        );
+        assert_eq!(
+            dispositions(&load(&bundle))[1],
+            UnityFsEntryDisposition::Resource { resource_index: 0 }
+        );
+    }
+
+    #[test]
     fn block_decode_failure_discards_the_whole_load() {
         let first = serialized(&[1, 2], 8);
         let second = serialized(&[3], 8);
@@ -1508,12 +1649,27 @@ mod tests {
         let healthy = bundle_with_block_per_entry(&parts, &[true, true], &[]);
         assert_eq!(load(&healthy).entries().len(), 2);
 
-        // The first entry loaded and was appended before the second block's
-        // decode failed; nothing of it may survive.
+        // The second block's decode fails while the entries are still being
+        // materialized, before either is appended.
         let broken = bundle_with_block_per_entry(&parts, &[true, true], &[1]);
         let error = load_with(&broken, |_| {}).unwrap_err();
         assert!(
             matches!(&error, UnityFsSnapshotError::Load(inner) if inner.to_string().contains("LZ4")),
+            "{error}"
+        );
+
+        // Both entries materialize and the first is appended; parsing the
+        // second then fails on a duplicate Path ID. The partially built
+        // collection is discarded with the error.
+        let duplicate = [
+            ("a.assets", serialized(&[1, 2], 8)),
+            ("b.assets", serialized(&[3, 3], 8)),
+        ];
+        let late = bundle_with_block_per_entry(&duplicate, &[true, true], &[]);
+        let error = load_with(&late, |_| {}).unwrap_err();
+        assert!(
+            matches!(&error, UnityFsSnapshotError::Load(inner)
+                if inner.to_string().contains("duplicate Path ID")),
             "{error}"
         );
 
@@ -2040,6 +2196,125 @@ mod tests {
                 "{label}: {error}"
             );
         }
+    }
+
+    /// Bytes of every object name the collection retains.
+    fn retained_name_bytes(collection: &AssetCollection) -> usize {
+        collection
+            .serialized_files()
+            .iter()
+            .enumerate()
+            .flat_map(|(file_index, loaded)| {
+                loaded
+                    .file
+                    .objects
+                    .iter()
+                    .map(move |object| (file_index, object.path_id))
+            })
+            .filter_map(|(file_index, path_id)| {
+                collection
+                    .object_metadata(file_index, path_id)
+                    .and_then(|metadata| metadata.name.as_deref())
+                    .map(str::len)
+            })
+            .sum()
+    }
+
+    #[test]
+    fn retained_names_never_exceed_the_name_byte_budget() {
+        let bytes = container_bundle();
+        let set = |budget: &mut UnityFsRuntimeBudget, value: u64| {
+            budget.maximum_post_load_name_bytes = usize::try_from(value).unwrap();
+        };
+        let smallest = smallest_passing(4096, |value| {
+            load_with(&bytes, |budget| set(budget, value)).is_ok()
+        });
+        let load = load_with(&bytes, |budget| set(budget, smallest)).unwrap();
+        // The AssetBundle's m_AssetBundleName ("bundle-name") replaces its
+        // charged m_Name ("root"); the replacement must be paid for as well.
+        assert_eq!(
+            load.collection()
+                .object_metadata(0, 100)
+                .and_then(|metadata| metadata.name.as_deref()),
+            Some("bundle-name")
+        );
+        let retained = retained_name_bytes(load.collection());
+        assert!(
+            retained <= usize::try_from(smallest).unwrap(),
+            "{retained} retained name bytes under a {smallest}-byte budget"
+        );
+    }
+
+    #[test]
+    fn uncompressed_stream_limit_is_classified_alike_for_any_block_layout() {
+        let one_block = bundle_with_block_per_entry(&[("a", resource(300))], &[false], &[]);
+        let two_blocks = bundle_with_block_per_entry(
+            &[("a", resource(150)), ("b", resource(150))],
+            &[false, false],
+            &[],
+        );
+        for bytes in [&one_block, &two_blocks] {
+            load(bytes);
+            let error = load_with(bytes, |budget| {
+                budget.maximum_uncompressed_bundle_bytes = 299;
+            })
+            .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    UnityFsSnapshotError::BudgetExceeded {
+                        category: UnityFsBudgetCategory::UncompressedBundleBytes,
+                        ..
+                    }
+                ),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn storage_blocks_this_path_cannot_read_are_refused_even_when_unread() {
+        let stored = (resource(16), 0_u16);
+        load(&bundle_with_unread_blocks(&[
+            stored.clone(),
+            (resource(8), 0),
+        ]));
+        // A valid LZ4 block carrying the UnityCN marker would decode without
+        // its key; it is refused instead, read or not.
+        let marked_lz4 = (lz4_literals(b"marked"), 0x100 | 2);
+        let cases = [
+            (vec![stored.clone(), (resource(8), 6)], "Oodle"),
+            (vec![stored.clone(), (resource(8), 4)], "Lzham"),
+            (vec![stored.clone(), (resource(8), 0x3f)], "Unknown"),
+            (vec![stored.clone(), marked_lz4.clone()], "UnityCN"),
+            (vec![marked_lz4, stored.clone()], "UnityCN"),
+        ];
+        for (blocks, expected) in cases {
+            let error = load_with(&bundle_with_unread_blocks(&blocks), |_| {}).unwrap_err();
+            assert!(
+                matches!(&error, UnityFsSnapshotError::Load(crate::Error::Unsupported(message))
+                    if message.contains(expected)),
+                "{expected}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn unreadable_sprite_atlases_are_omitted_like_the_ordinary_loader_and_counted() {
+        let atlas_class = crate::sprite_atlas::SPRITE_ATLAS_CLASS_ID;
+        // A readable name followed by nothing: the atlas body cannot be read.
+        let mut payload = Vec::new();
+        push_aligned_string(&mut payload, "atlas");
+        let file = synthetic_v22_file("2022.3.62f1", &[(atlas_class, 1, payload)], &[]);
+        let bundle = unityfs_v8_entries(&[("atlas.assets", &file)], &[]);
+        let ordinary = AssetCollection::load("root", Region::from_vec(bundle.clone())).unwrap();
+        let bounded = load(&bundle);
+        assert_eq!(
+            format!("{ordinary:?}"),
+            format!("{:?}", bounded.collection())
+        );
+        assert_eq!(bounded.usage().omitted_sprite_atlases, 1);
+        assert_eq!(load(&container_bundle()).usage().omitted_sprite_atlases, 0);
     }
 
     #[test]

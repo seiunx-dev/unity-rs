@@ -300,5 +300,50 @@ class PythonApiSurfaceAuditTests(unittest.TestCase):
             )
 
 
+    def test_snapshot_methods_are_classified_per_owning_type(self) -> None:
+        source = check_python_api_surface.CORE_SNAPSHOT_SOURCE.read_text(encoding="utf-8")
+        loader = check_python_api_surface.CORE_LOADER_SOURCE.read_text(encoding="utf-8")
+        lib = check_python_api_surface.CORE_LIB_SOURCE.read_text(encoding="utf-8")
+        table = check_python_api_surface.CORE_SNAPSHOT_RUST_ONLY_DISPOSITION
+        altered = source.replace(
+            "impl UnityFsSnapshotLoad {",
+            "impl UnityFsRuntimeUsage {\n"
+            "    pub const fn usage(&self) -> Self {\n"
+            "        *self\n"
+            "    }\n"
+            "}\n\n"
+            "impl UnityFsSnapshotLoad {",
+            1,
+        )
+        self.assertNotEqual(altered, source)
+        with self.assertRaisesRegex(
+            check_python_api_surface.AuditError,
+            r"unclassified: \['UnityFsRuntimeUsage::usage'\]",
+        ):
+            check_python_api_surface.validate_snapshot_api_disposition(
+                altered, loader, lib, table
+            )
+
+    def test_audit_declaration_scan_includes_const_functions(self) -> None:
+        audit = check_python_api_surface.CORE_AUDIT_SOURCE.read_text(encoding="utf-8")
+        bundle = check_python_api_surface.CORE_BUNDLE_SOURCE.read_text(encoding="utf-8")
+        lib = check_python_api_surface.CORE_LIB_SOURCE.read_text(encoding="utf-8")
+        for declaration in (
+            "pub fn newly_public() -> bool {\n    true\n}\n",
+            "pub const fn newly_public() -> bool {\n    true\n}\n",
+        ):
+            with self.subTest(declaration=declaration):
+                with self.assertRaisesRegex(
+                    check_python_api_surface.AuditError,
+                    r"unclassified: \['newly_public'\]",
+                ):
+                    check_python_api_surface.validate_audit_api_disposition(
+                        audit + "\n" + declaration,
+                        bundle,
+                        lib,
+                        check_python_api_surface.CORE_AUDIT_RUST_ONLY_DISPOSITION,
+                        check_python_api_surface.CORE_AUDIT_BUNDLE_RUST_ONLY_DISPOSITION,
+                    )
+
 if __name__ == "__main__":
     unittest.main()

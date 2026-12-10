@@ -15,7 +15,7 @@ use crate::bundle::{
 };
 use crate::endian::{Endian, EndianReader};
 use crate::serialized::{
-    SerializedFile, SerializedFileObservation, SerializedObservationBudget,
+    ObjectTableDenial, SerializedFile, SerializedFileObservation, SerializedObservationBudget,
     SerializedObservationLimits, SerializedOpenOptions, SerializedParseLimits,
 };
 use crate::serialized_file::SerializedFileHeader;
@@ -404,11 +404,39 @@ impl UnityFsAuditReport {
         Ok(())
     }
 
+    /// Makes room for one more serialized observation. Growth is planned
+    /// here, not by the vector, so the capacity gained is charged before it
+    /// is allocated; a slot already paid for is not charged again.
     fn reserve_serialized_observation(&mut self) -> Result<()> {
-        self.charge_index_bytes(std::mem::size_of::<SerializedV22Observation>())?;
-        self.serialized_v22.try_reserve(1).map_err(|error| {
-            Error::invalid_data(format!("cannot grow serialized audit results: {error}"))
-        })
+        let element_bytes = std::mem::size_of::<SerializedV22Observation>();
+        let length = self.serialized_v22.len();
+        let before = self.serialized_v22.capacity();
+        if length < before {
+            return Ok(());
+        }
+        let target = before.saturating_mul(2).max(4);
+        let charge = (target - before)
+            .checked_mul(element_bytes)
+            .ok_or_else(|| {
+                Error::invalid_data("serialized audit result allocation size overflowed")
+            })?;
+        self.charge_index_bytes(charge)?;
+        self.serialized_v22
+            .try_reserve_exact(target - length)
+            .map_err(|error| {
+                Error::invalid_data(format!("cannot grow serialized audit results: {error}"))
+            })?;
+        // The allocator may round up; charge whatever it added beyond the plan.
+        let allocated = self.serialized_v22.capacity();
+        if allocated > target {
+            let extra = (allocated - target)
+                .checked_mul(element_bytes)
+                .ok_or_else(|| {
+                    Error::invalid_data("serialized audit result allocation size overflowed")
+                })?;
+            self.charge_index_bytes(extra)?;
+        }
+        Ok(())
     }
 }
 
@@ -519,7 +547,7 @@ fn open_bundle(
         max_uncompressed_block_size: limits.maximum_uncompressed_bundle_bytes,
         ..BundleParseLimits::default()
     };
-    match UnityFsBundle::open_with_options(
+    match UnityFsBundle::open_for_audit(
         region,
         BundleOpenOptions {
             limits: bundle_limits,
@@ -897,8 +925,8 @@ fn inspect_v22_entry(
         &mut state.remaining_objects,
         state.serialized_budget.clone(),
     ) {
-        Ok(Some(observation)) => Ok(EntryV22Open::Parsed(Box::new(observation))),
-        Ok(None) => {
+        Ok(Ok(observation)) => Ok(EntryV22Open::Parsed(Box::new(observation))),
+        Ok(Err(denial)) => {
             push_finding(
                 report,
                 AuditReasonCode::AuditBudgetExceeded,
@@ -906,9 +934,14 @@ fn inspect_v22_entry(
                 None,
                 None,
                 None,
-                "serialized object table exceeds the remaining shared object budget",
+                &denial.to_string(),
             )?;
-            Ok(EntryV22Open::Stop)
+            // Only shared exhaustion ends the audit. The per-entry ceiling
+            // refuses this table alone, so later entries are still observed.
+            Ok(match denial {
+                ObjectTableDenial::Shared { .. } => EntryV22Open::Stop,
+                ObjectTableDenial::PerEntry { .. } => EntryV22Open::Skip,
+            })
         }
         Err(error) => {
             if record_shared_parser_budget_exhaustion(
@@ -1896,6 +1929,97 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn object_budget_findings_name_the_limit_that_refused_the_table() {
+        let two = serialized_v22(&[1, 2], &[(0, 1), (1, 1)], &[]);
+        let one = serialized_v22(&[3], &[(0, 1)], &[]);
+        let entries = [
+            ("assets/two.assets", &two[..]),
+            ("assets/one.assets", &one[..]),
+        ];
+
+        // The per-entry ceiling refuses only the table it applies to; the
+        // shared budget has rows left, so the next entry is still observed.
+        let per_entry = UnityFsAuditLimits {
+            maximum_objects_per_entry: 1,
+            maximum_total_objects: 10,
+            ..UnityFsAuditLimits::default()
+        };
+        let report =
+            audit_unityfs_v8_snapshot(unityfs_v8_entries(&entries, &[]), per_entry).unwrap();
+        let denial = report
+            .findings
+            .iter()
+            .find(|finding| finding.code == AuditReasonCode::AuditBudgetExceeded)
+            .unwrap();
+        assert_eq!(denial.entry_ordinal, Some(0));
+        assert!(
+            denial.detail.contains("per-entry ceiling is 1"),
+            "{}",
+            denial.detail
+        );
+        assert_eq!(report.serialized_v22.len(), 1);
+        assert_eq!(report.serialized_v22[0].entry_ordinal, 1);
+
+        // A shared shortfall still stops the audit and names the shared budget.
+        let shared = UnityFsAuditLimits {
+            maximum_objects_per_entry: 1,
+            maximum_total_objects: 1,
+            ..UnityFsAuditLimits::default()
+        };
+        let report = audit_unityfs_v8_snapshot(unityfs_v8_entries(&entries, &[]), shared).unwrap();
+        let denial = report
+            .findings
+            .iter()
+            .find(|finding| finding.code == AuditReasonCode::AuditBudgetExceeded)
+            .unwrap();
+        assert_eq!(denial.entry_ordinal, Some(0));
+        assert!(
+            denial.detail.contains("shared object budget has 1 left"),
+            "{}",
+            denial.detail
+        );
+        assert!(report.serialized_v22.is_empty());
+    }
+
+    #[test]
+    fn serialized_observation_reservations_charge_allocated_capacity() {
+        let mut report = UnityFsAuditReport::new(0, UnityFsAuditLimits::default());
+        let element = std::mem::size_of::<super::SerializedV22Observation>();
+        for _ in 0..9 {
+            report.reserve_serialized_observation().unwrap();
+            report.serialized_v22.push(super::SerializedV22Observation {
+                entry_ordinal: 0,
+                declared_file_bytes: 0,
+                metadata_known_bytes_consumed: 0,
+                metadata_declared_bytes: 0,
+                objects: Vec::new(),
+            });
+            assert_eq!(
+                report.index_bytes_used,
+                report.serialized_v22.capacity() * element,
+                "the index budget covers exactly the capacity allocated"
+            );
+        }
+
+        // Growth that the budget cannot cover fails before any allocation.
+        let mut tight = UnityFsAuditReport::new(
+            0,
+            UnityFsAuditLimits {
+                maximum_index_bytes: element,
+                ..UnityFsAuditLimits::default()
+            },
+        );
+        let error = tight.reserve_serialized_observation().unwrap_err();
+        assert!(error.to_string().contains("index allocation budget"));
+        assert_eq!(
+            tight.serialized_v22.capacity(),
+            0,
+            "nothing is allocated unpaid"
+        );
+        assert_eq!(tight.index_bytes_used, 0);
+    }
+
+    #[test]
     fn duplicate_ranges_gaps_and_out_of_bounds_are_reported_or_rejected() {
         let overlapping = serialized_v22(&[1, 2], &[(0, 2), (1, 2)], &[]);
         let report = observe(&overlapping, &[]).unwrap();
@@ -2129,6 +2253,18 @@ pub(crate) mod tests {
         assert_eq!(
             bundle.blocks_info_observation.known_bytes_consumed + 1,
             bundle.blocks_info_observation.declared_bytes
+        );
+        // Only the audit open scans the suffix; an ordinary open skips it.
+        assert!(!bundle.blocks_info_observation.remainder_is_all_zero);
+        let audited =
+            UnityFsBundle::open_for_audit(&root, crate::bundle::BundleOpenOptions::default())
+                .unwrap();
+        assert_eq!(
+            audited.blocks_info_observation,
+            crate::bundle::BlocksInfoObservation {
+                remainder_is_all_zero: true,
+                ..bundle.blocks_info_observation
+            }
         );
     }
 }

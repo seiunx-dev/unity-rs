@@ -570,10 +570,25 @@ impl UnityFsBundle {
         )
     }
 
+    pub fn open_with_options(region: &Region, options: BundleOpenOptions) -> Result<Self> {
+        Self::open_inner(region, options, RemainderScan::Skip)
+    }
+
+    /// Opens a bundle for the opt-in coverage audit, which also reports
+    /// whether the uninterpreted blocks-info suffix is all zero. Ordinary
+    /// opens never scan that suffix.
+    pub(crate) fn open_for_audit(region: &Region, options: BundleOpenOptions) -> Result<Self> {
+        Self::open_inner(region, options, RemainderScan::Scan)
+    }
+
     // Keeping the header, blocks-info location, and logical block mapping in one
     // linear routine makes the format's position transitions auditable.
     #[allow(clippy::too_many_lines)]
-    pub fn open_with_options(region: &Region, options: BundleOpenOptions) -> Result<Self> {
+    fn open_inner(
+        region: &Region,
+        options: BundleOpenOptions,
+        remainder_scan: RemainderScan,
+    ) -> Result<Self> {
         let BundleOpenOptions {
             limits,
             oodle_decoder,
@@ -629,7 +644,7 @@ impl UnityFsBundle {
             limits,
             oodle_decoder.as_deref(),
         )?;
-        let parsed_blocks_info = parse_blocks_info_observed(&blocks_info, limits)?;
+        let parsed_blocks_info = parse_blocks_info_observed(&blocks_info, limits, remainder_scan)?;
         let BlocksInfoParse {
             hash: blocks_info_hash,
             mut blocks,
@@ -1821,11 +1836,22 @@ fn parse_blocks_info(
     bytes: &[u8],
     limits: BundleParseLimits,
 ) -> Result<([u8; 16], Vec<StorageBlock>, Vec<BundleEntry>)> {
-    let parsed = parse_blocks_info_observed(bytes, limits)?;
+    let parsed = parse_blocks_info_observed(bytes, limits, RemainderScan::Skip)?;
     Ok((parsed.hash, parsed.blocks, parsed.entries))
 }
 
-fn parse_blocks_info_observed(bytes: &[u8], limits: BundleParseLimits) -> Result<BlocksInfoParse> {
+/// Whether a blocks-info parse checks its uninterpreted suffix for zeros.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemainderScan {
+    Skip,
+    Scan,
+}
+
+fn parse_blocks_info_observed(
+    bytes: &[u8],
+    limits: BundleParseLimits,
+    remainder_scan: RemainderScan,
+) -> Result<BlocksInfoParse> {
     let mut reader = EndianReader::new(Cursor::new(bytes), Endian::Big);
     let hash_bytes = reader.read_bytes(16)?;
     let blocks_info_hash = hash_bytes
@@ -1891,11 +1917,18 @@ fn parse_blocks_info_observed(bytes: &[u8], limits: BundleParseLimits) -> Result
     let remaining_bytes = declared_bytes
         .checked_sub(known_bytes_consumed)
         .ok_or_else(|| Error::invalid_data("UnityFS blocks-info cursor exceeds its input"))?;
-    let consumed_length = usize::try_from(known_bytes_consumed)
-        .map_err(|_| Error::invalid_data("UnityFS blocks-info cursor is too large"))?;
-    let remainder_is_all_zero = bytes
-        .get(consumed_length..)
-        .is_some_and(|tail| tail.iter().all(|byte| *byte == 0));
+    let remainder_is_all_zero = match remainder_scan {
+        // Ordinary opens never read the suffix; the field is crate-internal
+        // there and only the audit, which scans, reports it.
+        RemainderScan::Skip => false,
+        RemainderScan::Scan => {
+            let consumed_length = usize::try_from(known_bytes_consumed)
+                .map_err(|_| Error::invalid_data("UnityFS blocks-info cursor is too large"))?;
+            bytes
+                .get(consumed_length..)
+                .is_some_and(|tail| tail.iter().all(|byte| *byte == 0))
+        }
+    };
 
     Ok(BlocksInfoParse {
         hash: blocks_info_hash,

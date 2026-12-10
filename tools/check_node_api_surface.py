@@ -202,8 +202,9 @@ CORE_AUDIT_BUNDLE_RUST_ONLY_DISPOSITION = {
 # companion mapping describes one immutable collection by position and
 # explicitly does not prove resource, external, or AnimationClip coverage, so
 # binding it before an application schema and evidence rules are reviewed would
-# invite callers to read the mapping as completeness. Method names are listed
-# bare because the audit scans declarations, not their owning impl blocks.
+# invite callers to read the mapping as completeness. Associated items are
+# keyed by their owning type, so a same-name item on another type needs its
+# own row.
 CORE_SNAPSHOT_RUST_ONLY_DISPOSITION = {
     "unityfs_snapshot::UnityFsRuntimeBudget": (
         "Rust-only fail-closed runtime budget; defaults equal the audit limits"
@@ -222,16 +223,16 @@ CORE_SNAPSHOT_RUST_ONLY_DISPOSITION = {
     "unityfs_snapshot::UnityFsSnapshotLoad": (
         "Rust-only immutable collection plus companion mapping with no completeness claim"
     ),
-    "unityfs_snapshot::load_unityfs_v8_snapshot": (
+    "unityfs_snapshot::AssetCollection::load_unityfs_v8_snapshot": (
         "AssetCollection constructor for one owned snapshot; intentionally not wired to Node"
     ),
-    "unityfs_snapshot::collection": "UnityFsSnapshotLoad accessor to the shared collection",
-    "unityfs_snapshot::entries": "UnityFsSnapshotLoad accessor to the entry mapping",
-    "unityfs_snapshot::file_index_for_entry": "UnityFsSnapshotLoad ordinal to file_index lookup",
-    "unityfs_snapshot::entry_ordinal_for_file": "UnityFsSnapshotLoad file_index to ordinal lookup",
-    "unityfs_snapshot::snapshot_sha256": "UnityFsSnapshotLoad verified digest accessor",
-    "unityfs_snapshot::snapshot_bytes": "UnityFsSnapshotLoad owned snapshot size accessor",
-    "unityfs_snapshot::usage": "UnityFsSnapshotLoad budget consumption accessor",
+    "unityfs_snapshot::UnityFsSnapshotLoad::collection": "UnityFsSnapshotLoad accessor to the shared collection",
+    "unityfs_snapshot::UnityFsSnapshotLoad::entries": "UnityFsSnapshotLoad accessor to the entry mapping",
+    "unityfs_snapshot::UnityFsSnapshotLoad::file_index_for_entry": "UnityFsSnapshotLoad ordinal to file_index lookup",
+    "unityfs_snapshot::UnityFsSnapshotLoad::entry_ordinal_for_file": "UnityFsSnapshotLoad file_index to ordinal lookup",
+    "unityfs_snapshot::UnityFsSnapshotLoad::snapshot_sha256": "UnityFsSnapshotLoad verified digest accessor",
+    "unityfs_snapshot::UnityFsSnapshotLoad::snapshot_bytes": "UnityFsSnapshotLoad owned snapshot size accessor",
+    "unityfs_snapshot::UnityFsSnapshotLoad::usage": "UnityFsSnapshotLoad budget consumption accessor",
 }
 
 MAPPED_OBJECTS = ("FileInfo", "ObjectInfo", "ResourceInfo")

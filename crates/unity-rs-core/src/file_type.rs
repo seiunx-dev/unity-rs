@@ -174,17 +174,39 @@ fn bundle_data_offset(header: &[u8], file_size: u64) -> Option<usize> {
         .enumerate()
         .filter(|(offset, magic)| *offset != 0 && *magic == UNITY_FS_MAGIC)
         .map(|(offset, _)| offset)
-        .find(|offset| valid_unity_fs_candidate(header, *offset, file_size))
+        .find(|offset| {
+            valid_unity_fs_candidate(header, *offset, file_size, |version| {
+                matches!(version, 6 | 7)
+            })
+        })
 }
 
-fn valid_unity_fs_candidate(header: &[u8], offset: usize, file_size: u64) -> bool {
+/// Offset of a well-formed `UnityFS` version 8 header embedded after byte
+/// zero within `header`. Ordinary detection recognizes only embedded v6 and
+/// v7 bundles and is unchanged; the bounded snapshot loader uses this to
+/// refuse an entry that hides a v8 bundle behind an opaque prefix.
+pub(crate) fn embedded_unity_fs_v8_offset(header: &[u8], file_size: u64) -> Option<usize> {
+    header
+        .windows(UNITY_FS_MAGIC.len())
+        .enumerate()
+        .filter(|(offset, magic)| *offset != 0 && *magic == UNITY_FS_MAGIC)
+        .map(|(offset, _)| offset)
+        .find(|offset| valid_unity_fs_candidate(header, *offset, file_size, |version| version == 8))
+}
+
+fn valid_unity_fs_candidate(
+    header: &[u8],
+    offset: usize,
+    file_size: u64,
+    accepts_version: impl Fn(u32) -> bool,
+) -> bool {
     let Some(version_offset) = offset.checked_add(UNITY_FS_MAGIC.len()) else {
         return false;
     };
     let Some(version) = read_u32_be(header, version_offset) else {
         return false;
     };
-    if !matches!(version, 6 | 7) {
+    if !accepts_version(version) {
         return false;
     }
 

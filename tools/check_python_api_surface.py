@@ -187,8 +187,9 @@ CORE_AUDIT_BUNDLE_RUST_ONLY_DISPOSITION = {
 # companion mapping describes one immutable collection by position and
 # explicitly does not prove resource, external, or AnimationClip coverage, so
 # binding it before an application schema and evidence rules are reviewed would
-# invite callers to read the mapping as completeness. Method names are listed
-# bare because the audit scans declarations, not their owning impl blocks.
+# invite callers to read the mapping as completeness. Associated items are
+# keyed by their owning type, so a same-name item on another type needs its
+# own row.
 CORE_SNAPSHOT_RUST_ONLY_DISPOSITION = {
     "unityfs_snapshot::UnityFsRuntimeBudget": (
         "Rust-only fail-closed runtime budget; defaults equal the audit limits"
@@ -207,16 +208,16 @@ CORE_SNAPSHOT_RUST_ONLY_DISPOSITION = {
     "unityfs_snapshot::UnityFsSnapshotLoad": (
         "Rust-only immutable collection plus companion mapping with no completeness claim"
     ),
-    "unityfs_snapshot::load_unityfs_v8_snapshot": (
+    "unityfs_snapshot::AssetCollection::load_unityfs_v8_snapshot": (
         "AssetCollection constructor for one owned snapshot; intentionally not wired to Python"
     ),
-    "unityfs_snapshot::collection": "UnityFsSnapshotLoad accessor to the shared collection",
-    "unityfs_snapshot::entries": "UnityFsSnapshotLoad accessor to the entry mapping",
-    "unityfs_snapshot::file_index_for_entry": "UnityFsSnapshotLoad ordinal to file_index lookup",
-    "unityfs_snapshot::entry_ordinal_for_file": "UnityFsSnapshotLoad file_index to ordinal lookup",
-    "unityfs_snapshot::snapshot_sha256": "UnityFsSnapshotLoad verified digest accessor",
-    "unityfs_snapshot::snapshot_bytes": "UnityFsSnapshotLoad owned snapshot size accessor",
-    "unityfs_snapshot::usage": "UnityFsSnapshotLoad budget consumption accessor",
+    "unityfs_snapshot::UnityFsSnapshotLoad::collection": "UnityFsSnapshotLoad accessor to the shared collection",
+    "unityfs_snapshot::UnityFsSnapshotLoad::entries": "UnityFsSnapshotLoad accessor to the entry mapping",
+    "unityfs_snapshot::UnityFsSnapshotLoad::file_index_for_entry": "UnityFsSnapshotLoad ordinal to file_index lookup",
+    "unityfs_snapshot::UnityFsSnapshotLoad::entry_ordinal_for_file": "UnityFsSnapshotLoad file_index to ordinal lookup",
+    "unityfs_snapshot::UnityFsSnapshotLoad::snapshot_sha256": "UnityFsSnapshotLoad verified digest accessor",
+    "unityfs_snapshot::UnityFsSnapshotLoad::snapshot_bytes": "UnityFsSnapshotLoad owned snapshot size accessor",
+    "unityfs_snapshot::UnityFsSnapshotLoad::usage": "UnityFsSnapshotLoad budget consumption accessor",
 }
 
 CORE_IMPL_RANGES = (
@@ -573,9 +574,12 @@ def _public_declaration_names(source: str) -> set[str]:
     names: set[str] = set()
     for line in source.splitlines():
         parts = line.strip().split()
-        if len(parts) < 3 or parts[0] != "pub":
+        if parts[:1] != ["pub"]:
             continue
-        if parts[1] not in {"fn", "struct", "enum"}:
+        # `pub const fn` is as public as `pub fn`.
+        if parts[1:2] == ["const"]:
+            parts = parts[:1] + parts[2:]
+        if len(parts) < 3 or parts[1] not in {"fn", "struct", "enum"}:
             continue
         name = parts[2].split("(", 1)[0].split("<", 1)[0]
         if name.isidentifier():
@@ -624,8 +628,31 @@ def validate_audit_api_disposition(
 
 
 _SNAPSHOT_DECLARATION = re.compile(
-    r"^\s*pub\s+(?:const\s+)?(?:fn|struct|enum)\s+([A-Za-z_][A-Za-z0-9_]*)"
+    r"^\s*pub\s+(?:const\s+)?(?:fn|struct|enum)\s+([A-Za-z_]\w*)"
 )
+# A top-level inherent or trait impl; the owner is the implementing type.
+_IMPL_HEADER = re.compile(
+    r"^impl(?:<[^>]*>)?\s+(?:[A-Za-z_][\w:]*(?:<[^>]*>)?\s+for\s+)?([A-Za-z_]\w*)"
+)
+
+
+def _snapshot_declarations(source: str) -> set[str]:
+    """Public declarations before the test module, with each associated item
+    qualified by the type whose top-level impl block declares it."""
+    declared: set[str] = set()
+    owner: str | None = None
+    for line in source.split("#[cfg(test)]", 1)[0].splitlines():
+        if (impl := _IMPL_HEADER.match(line)) is not None:
+            owner = impl.group(1)
+            continue
+        if line.startswith("}"):
+            owner = None
+            continue
+        if (match := _SNAPSHOT_DECLARATION.match(line)) is None:
+            continue
+        name = match.group(1)
+        declared.add(name if owner is None or not line[:1].isspace() else f"{owner}::{name}")
+    return declared
 
 
 def validate_snapshot_api_disposition(
@@ -639,11 +666,7 @@ def validate_snapshot_api_disposition(
         raise AuditError("Core does not export the loader module")
     if "pub mod unityfs_snapshot;" not in loader_source:
         raise AuditError("Core loader does not export the bounded UnityFS snapshot module")
-    declared = {
-        match.group(1)
-        for line in snapshot_source.split("#[cfg(test)]", 1)[0].splitlines()
-        if (match := _SNAPSHOT_DECLARATION.match(line))
-    }
+    declared = _snapshot_declarations(snapshot_source)
     expected = {
         key.split("::", 1)[1]
         for key in disposition
