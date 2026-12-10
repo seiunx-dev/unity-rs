@@ -2683,7 +2683,10 @@ fn prepare_single_file_input(
         // to find. Looking anyway read the whole parent directory for every
         // bundle opened: 966 small bundles took 1.6 s to open that way and
         // 0.11 s without it.
-        let self_contained = detect_region(&region)?.file_type == FileType::BundleFile;
+        // A header that cannot be read here is left for the load itself to
+        // report, under whatever the caller's policy for unreadable inputs is.
+        let self_contained = detect_region(&region)
+            .is_ok_and(|detection| detection.file_type == FileType::BundleFile);
         let mut inputs = vec![(load_path, region)];
         if !self_contained {
             inputs.extend(companion_resource_inputs(path, limits, budget)?);

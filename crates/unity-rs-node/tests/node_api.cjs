@@ -2698,7 +2698,7 @@ console.log('node api: multi-buffer, resource range and scene ok')
     assert.equal(configured.exported.length, 1)
     assert.equal(configured.exported[0].payloadKind, 'raw')
     assert.equal(path.basename(configured.exported[0].outputPath), '7.dat')
-    for (const jobs of [-1, 257]) {
+    for (const jobs of [-1, 257, 1.5, 4294967296, Number.NaN, Infinity]) {
       assert.throws(
         () => exportStudio.exportWithOptions(path.join(outputDirectory, 'jobs'), { jobs }),
         /jobs/,

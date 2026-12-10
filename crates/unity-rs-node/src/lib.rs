@@ -1002,13 +1002,14 @@ pub struct ExportConfiguration {
     pub overwrite_existing: Option<bool>,
     pub restore_text_asset_extension: Option<bool>,
     pub pretty_json: Option<bool>,
-    /// Worker threads that decode and encode objects, 0 through 256. `1`,
-    /// the default, uses none; `0` uses one per core the machine reports.
-    /// Names, the report and every output byte are the same at any setting.
-    pub jobs: Option<u32>,
-    /// Flush every exported file to stable storage before publishing it.
-    /// Off by default: it costs one device flush per file. Publication is
-    /// atomic and no-clobber either way.
+    /// Worker threads that decode and encode objects: an integer from 0
+    /// through 256. `1`, the default, uses none; `0` uses one per core the
+    /// machine reports. Names, the report and every output byte are the same
+    /// at any setting.
+    pub jobs: Option<f64>,
+    /// Flush every exported file's contents to stable storage before
+    /// publishing it. Off by default: it costs one device flush per file,
+    /// and the directory is not synced. Publication is atomic either way.
     pub sync_files: Option<bool>,
     pub maximum_objects: Option<u32>,
     pub maximum_total_output_bytes: Option<i64>,
@@ -1169,14 +1170,7 @@ fn export_configuration(options: Option<ExportConfiguration>) -> Result<CoreExpo
         .unwrap_or(defaults.restore_text_asset_extension);
     configured.pretty_json = options.pretty_json.unwrap_or(defaults.pretty_json);
     if let Some(jobs) = options.jobs {
-        configured.jobs = usize::try_from(jobs)
-            .ok()
-            .filter(|jobs| *jobs <= MAXIMUM_EXPORT_JOBS)
-            .ok_or_else(|| {
-                invalid_arg(format!(
-                    "jobs {jobs} is outside the supported range 0 through {MAXIMUM_EXPORT_JOBS}"
-                ))
-            })?;
+        configured.jobs = export_jobs(jobs)?;
     }
     configured.sync_files = options.sync_files.unwrap_or(defaults.sync_files);
     Ok(configured)
@@ -1184,7 +1178,27 @@ fn export_configuration(options: Option<ExportConfiguration>) -> Result<CoreExpo
 
 /// The most export worker threads a caller may ask for, which is also the
 /// most Core starts.
-const MAXIMUM_EXPORT_JOBS: usize = 256;
+const MAXIMUM_EXPORT_JOBS: u16 = 256;
+
+/// A JavaScript number as a worker count.
+///
+/// Taken as the number itself rather than as a `u32`: that conversion wraps
+/// and truncates first, so 4294967296 would arrive as 0 and ask for every
+/// core, and 1.5 as 1.
+fn export_jobs(jobs: f64) -> Result<usize> {
+    (0..=MAXIMUM_EXPORT_JOBS)
+        // Exact: every candidate is an integer a double holds exactly, and
+        // NaN compares equal to none of them.
+        .find(|candidate| {
+            f64::from(*candidate).partial_cmp(&jobs) == Some(std::cmp::Ordering::Equal)
+        })
+        .map(usize::from)
+        .ok_or_else(|| {
+            invalid_arg(format!(
+                "jobs {jobs} is not an integer from 0 through {MAXIMUM_EXPORT_JOBS}"
+            ))
+        })
+}
 
 fn apply_export_limits(
     options: &ExportConfiguration,

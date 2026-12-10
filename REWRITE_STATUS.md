@@ -948,15 +948,18 @@ Python 的 wheel/sdist 发布元数据与本表统一使用 PyPI 的 Beta classi
 - **导出与加载吞吐（2026-12-10）**：一轮按实测排序的性能工作，全部在 64 核 EPYC 7B13 /
   ext4 的共享机上用同一份输入做新旧二进制 A/B，导出类对比同时比对整棵输出树的 SHA-256。
   (1) **批量导出默认不再逐文件 `sync_all`——行为变更**：发布仍是同目录临时文件加
-  no-clobber 硬链接/rename，文件只在写完后才以最终名字出现；去掉的只是「返回即掉电安全」
-  这一层，它每个文件一次设备 flush。67,042 个 GameObject/Transform JSON：45.0 s → 5.6 s，
+  no-clobber 硬链接/rename，文件只在写完后才以最终名字出现；去掉的只是发布前对文件内容
+  的那次 `sync_all`，它每个文件一次设备 flush（它本来也不同步目录项，因此从未构成
+  「返回即掉电安全」的承诺）。67,042 个 GameObject/Transform JSON：45.0 s → 5.6 s，
   输出树哈希相同；`ExportOptions::sync_files`（CLI `--fsync`、Python `sync_files=True`、
   Node `syncFiles`）恢复旧行为（实测 40.6 s）。解包、模型同级贴图和 Live2D 写盘路径未动。
   (2) **集合内并行导出**：`ExportOptions::jobs`（Core/Python/Node 默认 1 即串行，0 取
   `available_parallelism`，上限 256；CLI 默认 0，`--jobs N` 指定）。worker 只做不依赖前序
   状态的工作——选 payload、解码、把图像/纹理数组/TypeTree JSON 与 dump/Mesh OBJ/Shader 文本
   编码进内存（单对象 64 MiB 封顶，超出则交还发布线程按原路径流式编码；待发布编码字节合计
-  256 MiB 封顶，窗口为每 worker 2 个对象）；命名、碰撞后缀、元数据预算、输出预算、
+  256 MiB 封顶——达到后 worker 不再领取新对象，已在途的结果若会越过上限则整份丢弃、
+  轮到时由发布线程重做，只有发布线程正在等的那个对象豁免；窗口为每 worker 2 个对象）；
+  worker 内的 panic 由调用线程显式 join 后原样 `resume_unwind`，与串行路径一致；命名、碰撞后缀、元数据预算、输出预算、
   发布和失败记录仍由调用线程严格按对象顺序逐个完成，编码中途失败时已产生的字节照样经过
   输出限额写入器，因此错误优先级与串行一致。399 个包合成的单集合里 1610 张 Texture2D
   （PNG default）：113.8 s → 16.6 s（8）/ 6.1 s（32）/ 4.8 s（64），各档输出树哈希与串行

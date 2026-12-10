@@ -119,15 +119,17 @@ pub struct ExportOptions {
     pub maximum_monobehaviour_json_bytes: usize,
     pub maximum_mesh_object_bytes: u64,
     pub maximum_mesh_output_bytes: u64,
-    /// Whether each exported file is flushed to stable storage before it is
-    /// published.
+    /// Whether each exported file's contents are flushed to stable storage
+    /// (`File::sync_all`) before it is published.
     ///
-    /// Off by default. Publication stays atomic and no-clobber either way: a
-    /// file still appears under its final name only once it is complete. What
-    /// this adds is that the bytes survive a power loss the moment the export
-    /// returns, and that costs one device flush per file. Exporting 67,042
-    /// small objects took 40 s with it and 6 s without on Linux, and on
-    /// macOS the flush was four fifths of the time an export spent.
+    /// Off by default. Publication is atomic either way: a file appears under
+    /// its final name only once it is complete, and never over an existing
+    /// one unless `overwrite_existing` asks for that. The flush narrows what
+    /// a power loss can take, at one device flush per file; it does not sync
+    /// the directory, so it is not a promise that the name survives one.
+    /// Exporting 67,042 small objects took 40 s with it and 6 s without on
+    /// Linux, and on macOS the flush was four fifths of the time an export
+    /// spent.
     pub sync_files: bool,
     /// How many worker threads decode and encode objects.
     ///
@@ -136,8 +138,10 @@ pub struct ExportOptions {
     /// workers. File names, collision suffixes, budgets, the report and every
     /// output byte are the same at any setting, because objects are still
     /// named, charged and published one at a time in object order; only the
-    /// work that needs no shared state moves to the workers. Encoded payloads
-    /// wait in memory for their turn, so peak memory grows with this.
+    /// work that needs no shared state moves to the workers. Each worker
+    /// holds one object's decoded and encoded payload while it works, and up
+    /// to 256 MiB of finished payloads wait for their turn, so peak memory
+    /// grows with this.
     pub jobs: usize,
 }
 
@@ -322,6 +326,48 @@ pub fn export_collection_with_plan(
     options: ExportOptions,
     plan: ExportPlan<'_>,
 ) -> Result<ExportReport> {
+    export_with_worker_limits(
+        collection,
+        output_root,
+        options,
+        plan,
+        WorkerLimits::default(),
+    )
+}
+
+/// How much a worker and the queue behind it may hold. Fixed outside tests,
+/// which shrink both to reach the paths a real export needs hundreds of
+/// megabytes to reach.
+#[derive(Clone, Copy)]
+struct WorkerLimits {
+    /// The most encoded bytes a worker holds for one object. A larger
+    /// payload is encoded straight into its file when its turn comes, as it
+    /// would be without workers.
+    encode_buffer_bytes: usize,
+    /// The most payload bytes that may wait for their turn. Workers stop
+    /// starting objects once it is passed, and a payload that would pass it
+    /// is dropped and produced again by the publishing thread. The object
+    /// the publishing thread is waiting for is exempt, so a single payload
+    /// larger than this still exports.
+    pending_bytes: usize,
+}
+
+impl Default for WorkerLimits {
+    fn default() -> Self {
+        Self {
+            encode_buffer_bytes: 64 * 1024 * 1024,
+            pending_bytes: 256 * 1024 * 1024,
+        }
+    }
+}
+
+fn export_with_worker_limits(
+    collection: &AssetCollection,
+    output_root: &Path,
+    options: ExportOptions,
+    plan: ExportPlan<'_>,
+    limits: WorkerLimits,
+) -> Result<ExportReport> {
     let object_count = collection
         .serialized_files
         .iter()
@@ -347,30 +393,45 @@ pub fn export_collection_with_plan(
         return export_objects(collection, &output_root, options, plan, None);
     }
 
-    let pipeline = ExportPipeline::new(collection, options, plan, jobs);
+    let pipeline = ExportPipeline::new(collection, options, plan, jobs, limits);
     std::thread::scope(|scope| {
-        let mut workers = 0_usize;
-        for _ in 0..jobs {
-            // A thread the system will not give is a slower export, not a
-            // failed one.
-            if std::thread::Builder::new()
+        let mut workers = Vec::new();
+        // No room for the handles, or a thread the system will not give, is
+        // a slower export, not a failed one.
+        let wanted = if workers.try_reserve_exact(jobs).is_ok() {
+            jobs
+        } else {
+            0
+        };
+        for _ in 0..wanted {
+            if let Ok(worker) = std::thread::Builder::new()
                 .name("unity-rs-export".to_owned())
                 .spawn_scoped(scope, || pipeline.work())
-                .is_ok()
             {
-                workers += 1;
+                workers.push(worker);
             }
         }
-        // Dropped before the scope joins its threads, on every way out of
-        // this closure, so a worker waiting for room is never waited for.
-        let _stop = StopWorkers(&pipeline);
-        export_objects(
-            collection,
-            &output_root,
-            options,
-            plan,
-            (workers > 0).then_some(&pipeline),
-        )
+        let result = {
+            // Dropped on every way out of this block, an unwinding one
+            // included, so a worker waiting for room is never waited for.
+            let _stop = StopWorkers(&pipeline);
+            export_objects(
+                collection,
+                &output_root,
+                options,
+                plan,
+                (!workers.is_empty()).then_some(&pipeline),
+            )
+        };
+        for worker in workers {
+            // A worker runs the same decoders and the same caller-supplied
+            // schema provider the serial path runs on this thread, so what
+            // unwound there unwinds here, as it would have without workers.
+            if let Err(panic) = worker.join() {
+                std::panic::resume_unwind(panic);
+            }
+        }
+        result
     })
 }
 
@@ -437,7 +498,7 @@ fn export_objects(
                 Error::invalid_data(format!("cannot grow export records: {error}"))
             })?;
             let prepared = match pipeline {
-                Some(pipeline) => Some(pipeline.take(file_index, object_index)?),
+                Some(pipeline) => pipeline.take(file_index, object_index)?,
                 None => None,
             };
             let outcome = export_object(
@@ -476,19 +537,9 @@ fn export_objects(
     Ok(report)
 }
 
-/// The most encoded bytes a worker holds for one object while it waits to be
-/// published. A larger payload is encoded straight into its file when its
-/// turn comes, as it would be without workers.
-const PARALLEL_ENCODE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
-
 /// How many objects per worker may be finished ahead of the one being
 /// published.
 const PARALLEL_WINDOW_PER_WORKER: usize = 2;
-
-/// The most encoded bytes that may wait for their turn before the workers
-/// stop starting objects. One object is always allowed through, so a single
-/// payload larger than this still exports.
-const PARALLEL_PENDING_BYTES: usize = 256 * 1024 * 1024;
 
 /// The most worker threads one export starts, whatever was asked for.
 const MAXIMUM_EXPORT_JOBS: usize = 256;
@@ -497,15 +548,18 @@ const MAXIMUM_EXPORT_JOBS: usize = 256;
 struct PreparedObject {
     file_index: usize,
     object_index: usize,
-    selection: Result<PreparedSelection>,
+    /// `None` when the worker kept nothing: the payload was too large to
+    /// hold while it waits, and the publishing thread produces it again when
+    /// the object's turn comes, exactly as it would without workers.
+    selection: Option<Result<PreparedSelection>>,
 }
 
 impl PreparedObject {
     /// The payload bytes this object keeps in memory while it waits.
     fn held_bytes(&self) -> usize {
         match &self.selection {
-            Ok((_, _, _, PreparedPayload::Encoded { bytes, .. })) => bytes.len(),
-            Ok((_, _, _, PreparedPayload::Streamed(payload))) => match payload.as_ref() {
+            Some(Ok((_, _, _, PreparedPayload::Encoded { bytes, .. }))) => bytes.len(),
+            Some(Ok((_, _, _, PreparedPayload::Streamed(payload)))) => match payload.as_ref() {
                 ExportPayload::Bytes(bytes) => bytes.len(),
                 _ => 0,
             },
@@ -526,7 +580,11 @@ enum PreparedPayload {
 }
 
 /// Selects one object's payload and, where encoding is the expensive part and
-/// `encode` asks for it, encodes it into memory.
+/// `encode` gives a buffer size for it, encodes it into memory.
+///
+/// `None` only with `encode`: the encoded payload outgrew that size, and
+/// nothing is kept of it, the decoded form included, since that is larger
+/// still.
 fn prepare_object(
     collection: &AssetCollection,
     file: &SerializedFile,
@@ -534,41 +592,39 @@ fn prepare_object(
     object_index: usize,
     options: ExportOptions,
     schemas: Option<&dyn MonoBehaviourSchemaProvider>,
-    encode: bool,
-) -> Result<PreparedSelection> {
-    let class_id = file
-        .objects
-        .get(object_index)
-        .ok_or_else(|| {
-            Error::invalid_data(format!(
-                "serialized object index {object_index} is out of range"
-            ))
-        })?
-        .class_id;
-    let (base_name, extension, payload_kind, payload) = select_export_payload(
+    encode: Option<usize>,
+) -> Option<Result<PreparedSelection>> {
+    let Some(object) = file.objects.get(object_index) else {
+        return Some(Err(Error::invalid_data(format!(
+            "serialized object index {object_index} is out of range"
+        ))));
+    };
+    let (base_name, extension, payload_kind, payload) = match select_export_payload(
         collection,
         file,
         file_index,
         object_index,
-        class_id,
+        object.class_id,
         options,
         schemas,
-    )?;
-    let payload = if encode && payload.encodes() {
-        let mut buffer = EncodeBuffer::new(PARALLEL_ENCODE_BUFFER_BYTES);
+    ) {
+        Ok(selection) => selection,
+        Err(error) => return Some(Err(error)),
+    };
+    let payload = if let Some(limit) = encode.filter(|_| payload.encodes()) {
+        let mut buffer = EncodeBuffer::new(limit);
         let result = write_export_payload(&payload, file, &options, object_index, 0, &mut buffer);
         if buffer.abandoned {
-            PreparedPayload::Streamed(Box::new(payload))
-        } else {
-            PreparedPayload::Encoded {
-                bytes: buffer.bytes,
-                result,
-            }
+            return None;
+        }
+        PreparedPayload::Encoded {
+            bytes: buffer.bytes,
+            result,
         }
     } else {
         PreparedPayload::Streamed(Box::new(payload))
     };
-    Ok((base_name, extension, payload_kind, payload))
+    Some(Ok((base_name, extension, payload_kind, payload)))
 }
 
 /// A worker's in-memory output, holding at most `limit` bytes.
@@ -619,6 +675,7 @@ struct ExportPipeline<'a> {
     collection: &'a AssetCollection,
     options: ExportOptions,
     plan: ExportPlan<'a>,
+    limits: WorkerLimits,
     window: usize,
     state: Mutex<PipelineState>,
     /// A payload the publishing thread may be waiting for has arrived.
@@ -649,11 +706,13 @@ impl<'a> ExportPipeline<'a> {
         options: ExportOptions,
         plan: ExportPlan<'a>,
         jobs: usize,
+        limits: WorkerLimits,
     ) -> Self {
         Self {
             collection,
             options,
             plan,
+            limits,
             window: jobs.saturating_mul(PARALLEL_WINDOW_PER_WORKER),
             state: Mutex::new(PipelineState::default()),
             arrived: Condvar::new(),
@@ -674,7 +733,7 @@ impl<'a> ExportPipeline<'a> {
     fn has_room(&self, state: &PipelineState) -> bool {
         let ahead = state.started > state.taken;
         let window_full = state.started >= state.taken.saturating_add(self.window);
-        let memory_full = ahead && state.pending_bytes > PARALLEL_PENDING_BYTES;
+        let memory_full = ahead && state.pending_bytes > self.limits.pending_bytes;
         !window_full && !memory_full
     }
 
@@ -736,20 +795,28 @@ impl<'a> ExportPipeline<'a> {
                 object_index,
                 self.options,
                 self.plan.mono_schemas,
-                true,
+                Some(self.limits.encode_buffer_bytes),
             );
-            let prepared = PreparedObject {
+            let mut prepared = PreparedObject {
                 file_index,
                 object_index,
                 selection,
             };
             let mut state = self.lock();
-            state.pending_bytes = state.pending_bytes.saturating_add(prepared.held_bytes());
-            state.finished.insert(sequence, prepared);
-            delivery.delivered = true;
             // Only the publishing thread waits here, and only ever for the
             // object it has reached.
             let awaited = sequence == state.taken;
+            // Workers that had already started when the waiting payloads
+            // reached their limit still finish. What they made is dropped
+            // rather than added to the pile, unless it is the very object
+            // the publishing thread is waiting for.
+            let held = prepared.held_bytes();
+            if !awaited && state.pending_bytes.saturating_add(held) > self.limits.pending_bytes {
+                prepared.selection = None;
+            }
+            state.pending_bytes = state.pending_bytes.saturating_add(prepared.held_bytes());
+            state.finished.insert(sequence, prepared);
+            delivery.delivered = true;
             drop(state);
             if awaited {
                 self.arrived.notify_one();
@@ -761,8 +828,13 @@ impl<'a> ExportPipeline<'a> {
     /// one the publishing thread has reached.
     ///
     /// The outer error is the pipeline failing and ends the export. The inner
-    /// one is that object's own, recorded like any other.
-    fn take(&self, file_index: usize, object_index: usize) -> Result<Result<PreparedSelection>> {
+    /// one is that object's own, recorded like any other. `None` leaves the
+    /// object for the caller to produce.
+    fn take(
+        &self,
+        file_index: usize,
+        object_index: usize,
+    ) -> Result<Option<Result<PreparedSelection>>> {
         let mut state = self.lock();
         let sequence = state.taken;
         let prepared = loop {
@@ -866,8 +938,13 @@ fn export_object(
             object_index,
             context.options,
             context.schemas,
-            false,
-        ),
+            None,
+        )
+        .unwrap_or_else(|| {
+            Err(Error::invalid_data(
+                "export payload was not produced for streaming",
+            ))
+        }),
     }?;
     if matches!(&payload, PreparedPayload::Streamed(payload) if matches!(**payload, ExportPayload::Raw))
         && object.byte_size > context.options.maximum_raw_object_bytes
@@ -2160,11 +2237,11 @@ mod tests {
     use crate::source::Region;
 
     use super::{
-        EncodeBuffer, ExportMetadataBudget, ExportMode, ExportOptions, ExportReport,
-        FilenameFormat, MAX_PORTABLE_EXPORT_COMPONENT_BYTES, export_collection,
-        format_export_error, format_file_name, has_extension, join_export_path_fallibly,
-        lexical_absolute, portable_export_key, prepare_output_root, replace_backup_path,
-        sanitize_file_name, type_value_name, unique_output_path,
+        EncodeBuffer, ExportMetadataBudget, ExportMode, ExportOptions, ExportPlan, ExportReport,
+        FilenameFormat, MAX_PORTABLE_EXPORT_COMPONENT_BYTES, WorkerLimits, export_collection,
+        export_with_worker_limits, format_export_error, format_file_name, has_extension,
+        join_export_path_fallibly, lexical_absolute, portable_export_key, prepare_output_root,
+        replace_backup_path, sanitize_file_name, type_value_name, unique_output_path,
     };
     use crate::type_tree::{TypeField, TypeValue};
 
@@ -2599,6 +2676,15 @@ mod tests {
         label: &str,
         options: ExportOptions,
     ) -> ExportOutcome {
+        export_outcome_with_limits(collection, label, options, WorkerLimits::default())
+    }
+
+    fn export_outcome_with_limits(
+        collection: &AssetCollection,
+        label: &str,
+        options: ExportOptions,
+        limits: WorkerLimits,
+    ) -> ExportOutcome {
         let root = unique_temp_directory(label);
         let relative = |path: &Path| {
             path.strip_prefix(fs::canonicalize(&root).unwrap())
@@ -2606,7 +2692,11 @@ mod tests {
                 .unwrap()
                 .to_path_buf()
         };
-        let report = export_collection(collection, &root, options)
+        let plan = ExportPlan {
+            mono_schemas: None,
+            classes: None,
+        };
+        let report = export_with_worker_limits(collection, &root, options, plan, limits)
             .map(|mut report| {
                 for record in &mut report.exported {
                     record.output_path = relative(&record.output_path);
@@ -2689,7 +2779,10 @@ mod tests {
                 },
             ),
         ] {
-            let serial = export_outcome(&collection, "unity-rs-export-serial", options);
+            // The metadata budget charges every record its whole output
+            // path, so the two roots must be the same length for the two
+            // exports to be charged alike.
+            let serial = export_outcome(&collection, "unity-rs-export-jobs-one", options);
             if name == "defaults" {
                 let report = serial.0.as_ref().unwrap();
                 assert!(report.exported.len() >= 24, "{report:?}");
@@ -2709,7 +2802,7 @@ mod tests {
             for jobs in [0, 2, 5, 64] {
                 let parallel = export_outcome(
                     &collection,
-                    "unity-rs-export-parallel",
+                    "unity-rs-export-jobs-any",
                     ExportOptions {
                         jobs,
                         sync_files: jobs == 2,
@@ -2719,6 +2812,175 @@ mod tests {
                 assert_eq!(parallel.0, serial.0, "{name} report with {jobs} jobs");
                 assert_eq!(parallel.1, serial.1, "{name} files with {jobs} jobs");
             }
+        }
+    }
+
+    #[test]
+    fn a_budget_stops_an_export_at_the_same_object_with_or_without_workers() {
+        // Wherever a budget runs out, the objects before that point are
+        // published and the ones after are not, and workers running ahead of
+        // the publishing thread must not move the point.
+        let collection = mixed_collection();
+        let mut aborted = 0;
+        let mut completed = 0;
+        for maximum_metadata_bytes in (150..4000).step_by(173) {
+            let options = ExportOptions {
+                maximum_metadata_bytes,
+                ..ExportOptions::default()
+            };
+            let serial = export_outcome(&collection, "unity-rs-export-meta-one", options);
+            let parallel = export_outcome(
+                &collection,
+                "unity-rs-export-meta-any",
+                ExportOptions { jobs: 4, ..options },
+            );
+            assert_eq!(parallel, serial, "metadata budget {maximum_metadata_bytes}");
+            if serial.0.is_err() {
+                aborted += 1;
+            } else {
+                completed += 1;
+            }
+        }
+        assert!(aborted > 3, "only {aborted} budgets aborted the export");
+
+        for maximum_total_output_bytes in (0..4000).step_by(211) {
+            let options = ExportOptions {
+                maximum_total_output_bytes,
+                ..ExportOptions::default()
+            };
+            let serial = export_outcome(&collection, "unity-rs-export-size-one", options);
+            let parallel = export_outcome(
+                &collection,
+                "unity-rs-export-size-any",
+                ExportOptions { jobs: 4, ..options },
+            );
+            assert_eq!(
+                parallel, serial,
+                "output budget {maximum_total_output_bytes}"
+            );
+            completed += 1;
+        }
+        assert!(completed > 3);
+    }
+
+    #[test]
+    fn payloads_a_worker_may_not_hold_are_produced_at_their_turn_instead() {
+        // Shrunk far enough that the paths a real export needs hundreds of
+        // megabytes to reach are the only ones taken.
+        let collection = mixed_collection();
+        for (name, limits) in [
+            // Nothing a worker encodes fits, so every encoded kind is
+            // produced again by the publishing thread.
+            (
+                "no encode buffer",
+                WorkerLimits {
+                    encode_buffer_bytes: 0,
+                    ..WorkerLimits::default()
+                },
+            ),
+            // Small payloads fit and larger ones do not.
+            (
+                "small encode buffer",
+                WorkerLimits {
+                    encode_buffer_bytes: 96,
+                    ..WorkerLimits::default()
+                },
+            ),
+            // Nothing may wait, so whatever is finished ahead of its turn
+            // is dropped.
+            (
+                "no waiting payloads",
+                WorkerLimits {
+                    pending_bytes: 0,
+                    ..WorkerLimits::default()
+                },
+            ),
+            (
+                "few waiting payloads",
+                WorkerLimits {
+                    pending_bytes: 200,
+                    ..WorkerLimits::default()
+                },
+            ),
+        ] {
+            for options in [
+                ExportOptions::default(),
+                ExportOptions {
+                    mode: ExportMode::TypeTreeJson,
+                    ..ExportOptions::default()
+                },
+                ExportOptions {
+                    maximum_total_output_bytes: 600,
+                    maximum_texture_output_bytes: 16,
+                    ..ExportOptions::default()
+                },
+            ] {
+                let serial = export_outcome(&collection, "unity-rs-export-held-one", options);
+                assert!(!serial.1.is_empty());
+                for jobs in [2, 7] {
+                    let parallel = export_outcome_with_limits(
+                        &collection,
+                        "unity-rs-export-held-any",
+                        ExportOptions { jobs, ..options },
+                        limits,
+                    );
+                    assert_eq!(parallel, serial, "{name} with {jobs} jobs");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_unwinds_in_a_worker_unwinds_from_the_export() {
+        struct Unwinding;
+        impl crate::mono_schema::MonoBehaviourSchemaProvider for Unwinding {
+            fn schema(
+                &self,
+                _: crate::mono_schema::MonoBehaviourSchemaIdentity<'_>,
+            ) -> crate::Result<Option<&crate::serialized::TypeTree>> {
+                panic!("the schema provider gave up");
+            }
+
+            fn overrides_embedded_tree(&self) -> bool {
+                panic!("the schema provider gave up");
+            }
+        }
+
+        // A MonoBehaviour that carries its type tree: the provider is asked
+        // whether it outranks that tree.
+        let files = (0..8)
+            .map(|index| LoadedSerializedFile {
+                path: format!("behaviour-{index}.assets"),
+                file: SerializedFile::open(Region::from_bytes(synthetic_v22_mono_behaviour(true)))
+                    .unwrap(),
+            })
+            .collect();
+        let collection = AssetCollection::from_loaded_parts(files, Vec::new());
+        for jobs in [1, 3] {
+            let root = unique_temp_directory("unity-rs-export-unwinding");
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                export_with_worker_limits(
+                    &collection,
+                    &root,
+                    ExportOptions {
+                        jobs,
+                        ..ExportOptions::default()
+                    },
+                    ExportPlan {
+                        mono_schemas: Some(&Unwinding),
+                        classes: None,
+                    },
+                    WorkerLimits::default(),
+                )
+            }))
+            .expect_err("the provider's panic was swallowed");
+            // The provider's own panic, not a report that some thread died.
+            assert_eq!(
+                unwound.downcast_ref::<&str>().copied(),
+                Some("the schema provider gave up"),
+                "{jobs} jobs"
+            );
+            let _ = fs::remove_dir_all(root);
         }
     }
 

@@ -1018,8 +1018,8 @@ fn print_help(output: &mut impl Write) -> Result<()> {
          numbers list and export print, for example 114 for MonoBehaviour.\n  \
          --jobs <1-256>                Worker threads that decode and encode; the default\n  \
          is one per available core. Output is identical at any setting.\n  \
-         --fsync                       Flush every file to stable storage before publishing\n  \
-         it. Off by default: it costs one device flush per exported file.\n  \
+         --fsync                       Flush each file's contents to stable storage before\n  \
+         publishing it: one device flush per file. The directory is not synced.\n  \
          --compact-json\n\n\
          Extract options:\n  --overwrite\n\n\
          Live2D export:\n  Exports only MonoBehaviours whose resolved MonoScript class is CubismMoc.\n  \

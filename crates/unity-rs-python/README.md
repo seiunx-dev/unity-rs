@@ -321,8 +321,9 @@ and cumulative UTF-8 budget are checked before copying the input; only this
 bounded conversion of the caller's Python strings and tuples remains under the
 GIL. Export never follows symbolic-link destinations and publishes files
 atomically; by default it does not overwrite existing files. It does not flush
-each file to stable storage unless `sync_files=True` asks for that, which
-costs one device flush per exported file.
+each file's contents to stable storage unless `sync_files=True` asks for that,
+which costs one device flush per exported file and does not sync the
+directory.
 
 Caller-controlled lists are preflighted before conversion into owned Rust
 vectors. This includes in-memory file tables, schema collections, Cubism target
