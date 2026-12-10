@@ -2672,6 +2672,8 @@ console.log('node api: multi-buffer, resource range and scene ok')
       overwriteExisting: false,
       restoreTextAssetExtension: false,
       prettyJson: false,
+      jobs: 2,
+      syncFiles: true,
       maximumObjects: 1,
       maximumTotalOutputBytes: 1024,
       maximumMetadataBytes: 1024,
@@ -2696,6 +2698,12 @@ console.log('node api: multi-buffer, resource range and scene ok')
     assert.equal(configured.exported.length, 1)
     assert.equal(configured.exported[0].payloadKind, 'raw')
     assert.equal(path.basename(configured.exported[0].outputPath), '7.dat')
+    for (const jobs of [-1, 257]) {
+      assert.throws(
+        () => exportStudio.exportWithOptions(path.join(outputDirectory, 'jobs'), { jobs }),
+        /jobs/,
+      )
+    }
 
 
     const metadataLimitedRoot = path.join(outputDirectory, 'metadata-limited')

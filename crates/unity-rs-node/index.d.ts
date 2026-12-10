@@ -769,6 +769,18 @@ export interface ExportConfiguration {
   overwriteExisting?: boolean
   restoreTextAssetExtension?: boolean
   prettyJson?: boolean
+  /**
+   * Worker threads that decode and encode objects, 0 through 256. `1`,
+   * the default, uses none; `0` uses one per core the machine reports.
+   * Names, the report and every output byte are the same at any setting.
+   */
+  jobs?: number
+  /**
+   * Flush every exported file to stable storage before publishing it.
+   * Off by default: it costs one device flush per file. Publication is
+   * atomic and no-clobber either way.
+   */
+  syncFiles?: boolean
   maximumObjects?: number
   maximumTotalOutputBytes?: number
   maximumMetadataBytes?: number

@@ -1,10 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::image_export::{
     DEFAULT_JPEG_QUALITY, ImageEncodeOptions, ImageFormat, ImageRowOrder, PngCompression,
@@ -72,6 +73,9 @@ pub enum AudioExportFormat {
     Wav,
 }
 
+// Each flag is an independent switch a caller sets by name; none of them
+// combine into states.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExportOptions {
     pub mode: ExportMode,
@@ -115,6 +119,26 @@ pub struct ExportOptions {
     pub maximum_monobehaviour_json_bytes: usize,
     pub maximum_mesh_object_bytes: u64,
     pub maximum_mesh_output_bytes: u64,
+    /// Whether each exported file is flushed to stable storage before it is
+    /// published.
+    ///
+    /// Off by default. Publication stays atomic and no-clobber either way: a
+    /// file still appears under its final name only once it is complete. What
+    /// this adds is that the bytes survive a power loss the moment the export
+    /// returns, and that costs one device flush per file. Exporting 67,042
+    /// small objects took 40 s with it and 6 s without on Linux, and on
+    /// macOS the flush was four fifths of the time an export spent.
+    pub sync_files: bool,
+    /// How many worker threads decode and encode objects.
+    ///
+    /// `1`, the default, does everything on the calling thread. `0` uses the
+    /// parallelism the machine reports. Any other value asks for that many
+    /// workers. File names, collision suffixes, budgets, the report and every
+    /// output byte are the same at any setting, because objects are still
+    /// named, charged and published one at a time in object order; only the
+    /// work that needs no shared state moves to the workers. Encoded payloads
+    /// wait in memory for their turn, so peak memory grows with this.
+    pub jobs: usize,
 }
 
 impl Default for ExportOptions {
@@ -150,6 +174,8 @@ impl Default for ExportOptions {
             maximum_monobehaviour_json_bytes: 256 * 1024 * 1024,
             maximum_mesh_object_bytes: 512 * 1024 * 1024,
             maximum_mesh_output_bytes: 512 * 1024 * 1024,
+            sync_files: false,
+            jobs: 1,
         }
     }
 }
@@ -270,6 +296,13 @@ pub struct ExportPlan<'a> {
     pub classes: Option<&'a [i32]>,
 }
 
+impl ExportPlan<'_> {
+    fn selects(&self, class_id: i32) -> bool {
+        self.classes
+            .is_none_or(|classes| classes.contains(&class_id))
+    }
+}
+
 impl std::fmt::Debug for ExportPlan<'_> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -289,7 +322,6 @@ pub fn export_collection_with_plan(
     options: ExportOptions,
     plan: ExportPlan<'_>,
 ) -> Result<ExportReport> {
-    let schemas = plan.mono_schemas;
     let object_count = collection
         .serialized_files
         .iter()
@@ -305,6 +337,65 @@ pub fn export_collection_with_plan(
         )));
     }
     let output_root = prepare_output_root(output_root)?;
+    let jobs = match options.jobs {
+        0 => std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
+        jobs => jobs,
+    }
+    .min(object_count)
+    .min(MAXIMUM_EXPORT_JOBS);
+    if jobs <= 1 {
+        return export_objects(collection, &output_root, options, plan, None);
+    }
+
+    let pipeline = ExportPipeline::new(collection, options, plan, jobs);
+    std::thread::scope(|scope| {
+        let mut workers = 0_usize;
+        for _ in 0..jobs {
+            // A thread the system will not give is a slower export, not a
+            // failed one.
+            if std::thread::Builder::new()
+                .name("unity-rs-export".to_owned())
+                .spawn_scoped(scope, || pipeline.work())
+                .is_ok()
+            {
+                workers += 1;
+            }
+        }
+        // Dropped before the scope joins its threads, on every way out of
+        // this closure, so a worker waiting for room is never waited for.
+        let _stop = StopWorkers(&pipeline);
+        export_objects(
+            collection,
+            &output_root,
+            options,
+            plan,
+            (workers > 0).then_some(&pipeline),
+        )
+    })
+}
+
+/// Stops a pipeline's workers when dropped.
+struct StopWorkers<'pipeline, 'a>(&'pipeline ExportPipeline<'a>);
+
+impl Drop for StopWorkers<'_, '_> {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// Names, charges and publishes every selected object in object order.
+///
+/// With a `pipeline` the payload of each object arrives already selected, and
+/// where possible already encoded, by a worker; without one it is produced
+/// here. Everything that depends on what came before stays on this thread.
+fn export_objects(
+    collection: &AssetCollection,
+    output_root: &Path,
+    options: ExportOptions,
+    plan: ExportPlan<'_>,
+    pipeline: Option<&ExportPipeline<'_>>,
+) -> Result<ExportReport> {
+    let schemas = plan.mono_schemas;
     let mut report = ExportReport::default();
     let mut total_output_bytes = 0_u64;
     let mut metadata_budget = ExportMetadataBudget::new(options.maximum_metadata_bytes);
@@ -321,14 +412,12 @@ pub fn export_collection_with_plan(
             "export group name",
         )?;
         let group_path =
-            join_export_path_fallibly(&output_root, Path::new(&group_name), "export group path")?;
+            join_export_path_fallibly(output_root, Path::new(&group_name), "export group path")?;
         ensure_secure_export_directory(&group_path)?;
         let mut claimed_paths = HashSet::new();
 
         for (object_index, object) in loaded.file.objects.iter().enumerate() {
-            if let Some(classes) = plan.classes
-                && !classes.contains(&object.class_id)
-            {
+            if !plan.selects(object.class_id) {
                 continue;
             }
             let remaining_output_bytes = options
@@ -347,9 +436,14 @@ pub fn export_collection_with_plan(
             report.exported.try_reserve(1).map_err(|error| {
                 Error::invalid_data(format!("cannot grow export records: {error}"))
             })?;
+            let prepared = match pipeline {
+                Some(pipeline) => Some(pipeline.take(file_index, object_index)?),
+                None => None,
+            };
             let outcome = export_object(
                 &context,
                 object_index,
+                prepared,
                 remaining_output_bytes,
                 &mut claimed_paths,
                 &mut metadata_budget,
@@ -380,6 +474,342 @@ pub fn export_collection_with_plan(
     }
 
     Ok(report)
+}
+
+/// The most encoded bytes a worker holds for one object while it waits to be
+/// published. A larger payload is encoded straight into its file when its
+/// turn comes, as it would be without workers.
+const PARALLEL_ENCODE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+
+/// How many objects per worker may be finished ahead of the one being
+/// published.
+const PARALLEL_WINDOW_PER_WORKER: usize = 2;
+
+/// The most encoded bytes that may wait for their turn before the workers
+/// stop starting objects. One object is always allowed through, so a single
+/// payload larger than this still exports.
+const PARALLEL_PENDING_BYTES: usize = 256 * 1024 * 1024;
+
+/// The most worker threads one export starts, whatever was asked for.
+const MAXIMUM_EXPORT_JOBS: usize = 256;
+
+/// One object's payload as a worker hands it over.
+struct PreparedObject {
+    file_index: usize,
+    object_index: usize,
+    selection: Result<PreparedSelection>,
+}
+
+impl PreparedObject {
+    /// The payload bytes this object keeps in memory while it waits.
+    fn held_bytes(&self) -> usize {
+        match &self.selection {
+            Ok((_, _, _, PreparedPayload::Encoded { bytes, .. })) => bytes.len(),
+            Ok((_, _, _, PreparedPayload::Streamed(payload))) => match payload.as_ref() {
+                ExportPayload::Bytes(bytes) => bytes.len(),
+                _ => 0,
+            },
+            _ => 0,
+        }
+    }
+}
+
+type PreparedSelection = (String, String, &'static str, PreparedPayload);
+
+enum PreparedPayload {
+    /// Written straight into the output file when the object is published.
+    Streamed(Box<ExportPayload>),
+    /// Already encoded. `bytes` is everything the encoder wrote and `result`
+    /// is how it ended, so publishing replays exactly what streaming would
+    /// have done, a failure part-way through included.
+    Encoded { bytes: Vec<u8>, result: Result<()> },
+}
+
+/// Selects one object's payload and, where encoding is the expensive part and
+/// `encode` asks for it, encodes it into memory.
+fn prepare_object(
+    collection: &AssetCollection,
+    file: &SerializedFile,
+    file_index: usize,
+    object_index: usize,
+    options: ExportOptions,
+    schemas: Option<&dyn MonoBehaviourSchemaProvider>,
+    encode: bool,
+) -> Result<PreparedSelection> {
+    let class_id = file
+        .objects
+        .get(object_index)
+        .ok_or_else(|| {
+            Error::invalid_data(format!(
+                "serialized object index {object_index} is out of range"
+            ))
+        })?
+        .class_id;
+    let (base_name, extension, payload_kind, payload) = select_export_payload(
+        collection,
+        file,
+        file_index,
+        object_index,
+        class_id,
+        options,
+        schemas,
+    )?;
+    let payload = if encode && payload.encodes() {
+        let mut buffer = EncodeBuffer::new(PARALLEL_ENCODE_BUFFER_BYTES);
+        let result = write_export_payload(&payload, file, &options, object_index, 0, &mut buffer);
+        if buffer.abandoned {
+            PreparedPayload::Streamed(Box::new(payload))
+        } else {
+            PreparedPayload::Encoded {
+                bytes: buffer.bytes,
+                result,
+            }
+        }
+    } else {
+        PreparedPayload::Streamed(Box::new(payload))
+    };
+    Ok((base_name, extension, payload_kind, payload))
+}
+
+/// A worker's in-memory output, holding at most `limit` bytes.
+struct EncodeBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+    /// Set when the payload outgrew the buffer or memory for it ran out. The
+    /// object is then encoded again, into its file, by the publishing thread.
+    abandoned: bool,
+}
+
+impl EncodeBuffer {
+    const fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+            abandoned: false,
+        }
+    }
+}
+
+impl Write for EncodeBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let fits = self
+            .bytes
+            .len()
+            .checked_add(bytes.len())
+            .is_some_and(|end| end <= self.limit);
+        if self.abandoned || !fits || self.bytes.try_reserve(bytes.len()).is_err() {
+            self.abandoned = true;
+            self.bytes = Vec::new();
+            return Err(io::Error::other(
+                "export payload is too large to encode ahead of its turn",
+            ));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Hands objects to worker threads in object order and gives their payloads
+/// back in the same order.
+struct ExportPipeline<'a> {
+    collection: &'a AssetCollection,
+    options: ExportOptions,
+    plan: ExportPlan<'a>,
+    window: usize,
+    state: Mutex<PipelineState>,
+    /// A payload the publishing thread may be waiting for has arrived.
+    arrived: Condvar,
+    /// The publishing thread moved on, so a worker may start another object.
+    advanced: Condvar,
+}
+
+#[derive(Default)]
+struct PipelineState {
+    /// Where the next object to hand out is looked for.
+    next_file: usize,
+    next_object: usize,
+    /// Objects handed out and objects published, in object order.
+    started: usize,
+    taken: usize,
+    finished: BTreeMap<usize, PreparedObject>,
+    /// Bytes held by `finished`.
+    pending_bytes: usize,
+    stopped: bool,
+    /// A worker went away without delivering the object it had started.
+    lost: bool,
+}
+
+impl<'a> ExportPipeline<'a> {
+    fn new(
+        collection: &'a AssetCollection,
+        options: ExportOptions,
+        plan: ExportPlan<'a>,
+        jobs: usize,
+    ) -> Self {
+        Self {
+            collection,
+            options,
+            plan,
+            window: jobs.saturating_mul(PARALLEL_WINDOW_PER_WORKER),
+            state: Mutex::new(PipelineState::default()),
+            arrived: Condvar::new(),
+            advanced: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, PipelineState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether a worker may start another object now.
+    ///
+    /// The object the publishing thread waits for is always either already
+    /// handed out or the next one to be, so holding workers back cannot
+    /// leave it unstarted: with nothing handed out beyond `taken`, nothing
+    /// is pending either.
+    fn has_room(&self, state: &PipelineState) -> bool {
+        let ahead = state.started > state.taken;
+        let window_full = state.started >= state.taken.saturating_add(self.window);
+        let memory_full = ahead && state.pending_bytes > PARALLEL_PENDING_BYTES;
+        !window_full && !memory_full
+    }
+
+    /// Claims the next selected object, waiting while the workers are a full
+    /// window ahead of the publishing thread. `None` ends the worker.
+    fn claim(&self) -> Option<(usize, usize, usize)> {
+        let mut state = self.lock();
+        loop {
+            if state.stopped {
+                return None;
+            }
+            if self.has_room(&state) {
+                break;
+            }
+            state = self
+                .advanced
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        while let Some(loaded) = self.collection.serialized_files.get(state.next_file) {
+            let Some(object) = loaded.file.objects.get(state.next_object) else {
+                state.next_file += 1;
+                state.next_object = 0;
+                continue;
+            };
+            let object_index = state.next_object;
+            state.next_object += 1;
+            if self.plan.selects(object.class_id) {
+                let sequence = state.started;
+                state.started += 1;
+                // The publishing thread wakes one worker per object it
+                // takes. Where that made room for more than one, pass it on.
+                if self.has_room(&state) {
+                    self.advanced.notify_one();
+                }
+                return Some((sequence, state.next_file, object_index));
+            }
+        }
+        // Nothing is left: let every waiting worker find that out.
+        state.stopped = true;
+        self.advanced.notify_all();
+        None
+    }
+
+    /// Runs one worker until the objects run out or the export stops.
+    fn work(&self) {
+        while let Some((sequence, file_index, object_index)) = self.claim() {
+            // Reports the object as lost if preparing it unwinds, so that the
+            // publishing thread is not left waiting for it.
+            let mut delivery = Delivery {
+                pipeline: self,
+                delivered: false,
+            };
+            let file = &self.collection.serialized_files[file_index].file;
+            let selection = prepare_object(
+                self.collection,
+                file,
+                file_index,
+                object_index,
+                self.options,
+                self.plan.mono_schemas,
+                true,
+            );
+            let prepared = PreparedObject {
+                file_index,
+                object_index,
+                selection,
+            };
+            let mut state = self.lock();
+            state.pending_bytes = state.pending_bytes.saturating_add(prepared.held_bytes());
+            state.finished.insert(sequence, prepared);
+            delivery.delivered = true;
+            // Only the publishing thread waits here, and only ever for the
+            // object it has reached.
+            let awaited = sequence == state.taken;
+            drop(state);
+            if awaited {
+                self.arrived.notify_one();
+            }
+        }
+    }
+
+    /// Waits for the payload of the next object in order, which must be the
+    /// one the publishing thread has reached.
+    ///
+    /// The outer error is the pipeline failing and ends the export. The inner
+    /// one is that object's own, recorded like any other.
+    fn take(&self, file_index: usize, object_index: usize) -> Result<Result<PreparedSelection>> {
+        let mut state = self.lock();
+        let sequence = state.taken;
+        let prepared = loop {
+            if let Some(prepared) = state.finished.remove(&sequence) {
+                break prepared;
+            }
+            if state.lost {
+                return Err(Error::invalid_data(
+                    "an export worker stopped before delivering its object",
+                ));
+            }
+            state = self
+                .arrived
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        };
+        state.taken += 1;
+        state.pending_bytes = state.pending_bytes.saturating_sub(prepared.held_bytes());
+        drop(state);
+        self.advanced.notify_one();
+        if prepared.file_index != file_index || prepared.object_index != object_index {
+            return Err(Error::invalid_data(
+                "export workers and the publishing thread disagree on object order",
+            ));
+        }
+        Ok(prepared.selection)
+    }
+
+    /// Tells the workers to finish the object they hold and stop.
+    fn stop(&self) {
+        self.lock().stopped = true;
+        self.advanced.notify_all();
+    }
+}
+
+struct Delivery<'pipeline, 'a> {
+    pipeline: &'pipeline ExportPipeline<'a>,
+    delivered: bool,
+}
+
+impl Drop for Delivery<'_, '_> {
+    fn drop(&mut self) {
+        if !self.delivered {
+            self.pipeline.lock().lost = true;
+            self.pipeline.arrived.notify_all();
+        }
+    }
 }
 
 fn append_export_failure(
@@ -413,6 +843,7 @@ fn append_export_failure(
 fn export_object(
     context: &ObjectExportContext<'_>,
     object_index: usize,
+    prepared: Option<Result<PreparedSelection>>,
     remaining_output_bytes: u64,
     claimed_paths: &mut HashSet<String>,
     metadata_budget: &mut ExportMetadataBudget,
@@ -426,16 +857,19 @@ fn export_object(
     // as a failure. Refuse an impossible budget before decoding its payload.
     metadata_budget.preview(context.source.len())?;
 
-    let (base_name, extension, payload_kind, payload) = select_export_payload(
-        context.collection,
-        context.file,
-        context.file_index,
-        object_index,
-        object.class_id,
-        context.options,
-        context.schemas,
-    )?;
-    if matches!(&payload, ExportPayload::Raw)
+    let (base_name, extension, payload_kind, payload) = match prepared {
+        Some(prepared) => prepared,
+        None => prepare_object(
+            context.collection,
+            context.file,
+            context.file_index,
+            object_index,
+            context.options,
+            context.schemas,
+            false,
+        ),
+    }?;
+    if matches!(&payload, PreparedPayload::Streamed(payload) if matches!(**payload, ExportPayload::Raw))
         && object.byte_size > context.options.maximum_raw_object_bytes
     {
         return Err(Error::invalid_data(format!(
@@ -509,7 +943,7 @@ fn export_object(
 
 fn publish_export_payload(
     record: &ExportRecord,
-    payload: ExportPayload,
+    payload: PreparedPayload,
     context: &ObjectExportContext<'_>,
     object_index: usize,
     object_size: u64,
@@ -522,7 +956,20 @@ fn publish_export_payload(
         let mut writer =
             OutputLimitWriter::new(BufWriter::new(output.file_mut()), remaining_output_bytes);
         let write_result = (|| -> Result<()> {
-            write_export_payload(payload, context, object_index, object_size, &mut writer)?;
+            match payload {
+                PreparedPayload::Streamed(payload) => write_export_payload(
+                    &payload,
+                    context.file,
+                    &context.options,
+                    object_index,
+                    object_size,
+                    &mut writer,
+                )?,
+                PreparedPayload::Encoded { bytes, result } => {
+                    writer.write_all(&bytes)?;
+                    result?;
+                }
+            }
             writer.flush()?;
             Ok(())
         })();
@@ -534,25 +981,28 @@ fn publish_export_payload(
         write_result?;
         written = writer.written;
     }
-    output.persist(&record.output_path, context.options.overwrite_existing)?;
+    output.persist(
+        &record.output_path,
+        context.options.overwrite_existing,
+        context.options.sync_files,
+    )?;
     Ok(written)
 }
 
 fn write_export_payload(
-    payload: ExportPayload,
-    context: &ObjectExportContext<'_>,
+    payload: &ExportPayload,
+    file: &SerializedFile,
+    options: &ExportOptions,
     object_index: usize,
     object_size: u64,
     writer: &mut impl Write,
 ) -> Result<()> {
     match payload {
         ExportPayload::Raw => {
-            context
-                .file
-                .object_region(object_index)?
+            file.object_region(object_index)?
                 .copy_range(0, object_size, writer)?;
         }
-        ExportPayload::Bytes(bytes) => writer.write_all(&bytes)?,
+        ExportPayload::Bytes(bytes) => writer.write_all(bytes)?,
         ExportPayload::Region(region) => {
             region.copy_range(0, region.len(), writer)?;
         }
@@ -561,7 +1011,7 @@ fn write_export_payload(
             kind,
             maximum_output_bytes,
         } => {
-            write_direct_wav(&payload, kind, maximum_output_bytes, writer)?;
+            write_direct_wav(payload, *kind, *maximum_output_bytes, writer)?;
         }
         ExportPayload::Image {
             image,
@@ -570,47 +1020,42 @@ fn write_export_payload(
             maximum_output_bytes,
         } => {
             write_rgba_image_with_options(
-                &image,
-                format,
-                row_order,
+                image,
+                *format,
+                *row_order,
                 &ImageEncodeOptions {
-                    jpeg_quality: context.options.jpeg_quality,
-                    png_compression: context.options.png_compression,
-                    png_filter: context.options.png_filter,
-                    maximum_output_bytes,
+                    jpeg_quality: options.jpeg_quality,
+                    png_compression: options.png_compression,
+                    png_filter: options.png_filter,
+                    maximum_output_bytes: *maximum_output_bytes,
                     ..ImageEncodeOptions::default()
                 },
                 writer,
             )?;
         }
         ExportPayload::TextureArrayBundle { texture, limits } => {
-            write_texture2d_array_rgba_bundle(&texture, limits, writer)?;
+            write_texture2d_array_rgba_bundle(texture, *limits, writer)?;
         }
         ExportPayload::ShaderText(shader) => {
             shader.write_to(writer)?;
         }
         ExportPayload::TypeTreeJson(value) => {
             write_bounded_type_tree_json(
-                &value,
-                context.options.pretty_json,
-                context.options.maximum_type_tree_json_bytes,
+                value,
+                options.pretty_json,
+                options.maximum_type_tree_json_bytes,
                 writer,
             )?;
         }
         ExportPayload::TypeTreeDump(value) => {
-            let tree = context.file.object_type_tree(object_index)?;
-            write_type_tree_dump(
-                tree,
-                &value,
-                writer,
-                context.options.maximum_type_tree_dump_bytes,
-            )?;
+            let tree = file.object_type_tree(object_index)?;
+            write_type_tree_dump(tree, value, writer, options.maximum_type_tree_dump_bytes)?;
         }
         ExportPayload::MeshObj {
             mesh,
             maximum_output_bytes,
         } => {
-            write_mesh_obj(&mesh, writer, maximum_output_bytes)?;
+            write_mesh_obj(mesh, writer, *maximum_output_bytes)?;
         }
     }
     Ok(())
@@ -985,6 +1430,22 @@ fn read_simple_asset(
         _ => Err(Error::unsupported(format!(
             "class ID {class_id} has no simple binary exporter"
         ))),
+    }
+}
+
+impl ExportPayload {
+    /// Whether writing this payload is computation worth moving to a worker,
+    /// rather than a copy of bytes that already exist.
+    const fn encodes(&self) -> bool {
+        matches!(
+            self,
+            Self::Image { .. }
+                | Self::TextureArrayBundle { .. }
+                | Self::ShaderText(_)
+                | Self::TypeTreeJson(_)
+                | Self::TypeTreeDump(_)
+                | Self::MeshObj { .. }
+        )
     }
 }
 
@@ -1461,9 +1922,11 @@ impl AtomicExportFile {
         self.file.as_mut().expect("export temporary file is open")
     }
 
-    fn persist(&mut self, destination: &Path, overwrite: bool) -> Result<()> {
+    fn persist(&mut self, destination: &Path, overwrite: bool, sync: bool) -> Result<()> {
         self.file_mut().flush()?;
-        self.file_mut().sync_all()?;
+        if sync {
+            self.file_mut().sync_all()?;
+        }
         self.file
             .take()
             .ok_or_else(|| Error::invalid_data("export temporary file was already closed"))?;
@@ -1682,8 +2145,8 @@ fn has_extension(name: &str) -> bool {
 mod tests {
     use std::collections::HashSet;
     use std::fs;
-    use std::io::{Cursor, Read};
-    use std::path::PathBuf;
+    use std::io::{Cursor, Read, Write};
+    use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use flate2::read::ZlibDecoder;
@@ -1697,11 +2160,11 @@ mod tests {
     use crate::source::Region;
 
     use super::{
-        ExportMetadataBudget, ExportMode, ExportOptions, FilenameFormat,
-        MAX_PORTABLE_EXPORT_COMPONENT_BYTES, export_collection, format_export_error,
-        format_file_name, has_extension, join_export_path_fallibly, lexical_absolute,
-        portable_export_key, prepare_output_root, replace_backup_path, sanitize_file_name,
-        type_value_name, unique_output_path,
+        EncodeBuffer, ExportMetadataBudget, ExportMode, ExportOptions, ExportReport,
+        FilenameFormat, MAX_PORTABLE_EXPORT_COMPONENT_BYTES, export_collection,
+        format_export_error, format_file_name, has_extension, join_export_path_fallibly,
+        lexical_absolute, portable_export_key, prepare_output_root, replace_backup_path,
+        sanitize_file_name, type_value_name, unique_output_path,
     };
     use crate::type_tree::{TypeField, TypeValue};
 
@@ -2102,6 +2565,177 @@ mod tests {
         );
 
         fs::remove_dir_all(output).unwrap();
+    }
+
+    /// One of every kind of object the exporter writes, several times over,
+    /// so that workers finish out of order and names collide across objects.
+    fn mixed_collection() -> AssetCollection {
+        let mut files = Vec::new();
+        for round in 0..6 {
+            for (name, bytes) in [
+                ("text", synthetic_v22_text_asset()),
+                ("texture", synthetic_v22_texture2d()),
+                ("mesh", synthetic_v22_mesh()),
+                ("generic", synthetic_v22_embedded_tree(1)),
+                ("array", synthetic_v22_texture_array()),
+                // No schema is supplied, so this one is declined.
+                ("behaviour", synthetic_v22_mono_behaviour(false)),
+            ] {
+                files.push(LoadedSerializedFile {
+                    path: format!("{name}-{round}.assets"),
+                    file: SerializedFile::open(Region::from_bytes(bytes)).unwrap(),
+                });
+            }
+        }
+        AssetCollection::from_loaded_parts(files, Vec::new())
+    }
+
+    /// Everything an export leaves behind, with paths relative to its root:
+    /// the report, and every file with its bytes.
+    type ExportOutcome = (Result<ExportReport, String>, Vec<(PathBuf, Vec<u8>)>);
+
+    fn export_outcome(
+        collection: &AssetCollection,
+        label: &str,
+        options: ExportOptions,
+    ) -> ExportOutcome {
+        let root = unique_temp_directory(label);
+        let relative = |path: &Path| {
+            path.strip_prefix(fs::canonicalize(&root).unwrap())
+                .or_else(|_| path.strip_prefix(&root))
+                .unwrap()
+                .to_path_buf()
+        };
+        let report = export_collection(collection, &root, options)
+            .map(|mut report| {
+                for record in &mut report.exported {
+                    record.output_path = relative(&record.output_path);
+                }
+                report
+            })
+            .map_err(|error| {
+                error
+                    .to_string()
+                    .replace(&*root.to_string_lossy(), "<root>")
+            });
+        let mut files = Vec::new();
+        let mut pending = vec![root.clone()];
+        while let Some(directory) = pending.pop() {
+            let Ok(entries) = fs::read_dir(&directory) else {
+                continue;
+            };
+            for entry in entries {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    files.push((
+                        path.strip_prefix(&root).unwrap().to_path_buf(),
+                        fs::read(&path).unwrap(),
+                    ));
+                }
+            }
+        }
+        files.sort();
+        let _ = fs::remove_dir_all(root);
+        (report, files)
+    }
+
+    #[test]
+    fn worker_threads_change_nothing_an_export_writes_or_reports() {
+        let collection = mixed_collection();
+        for (name, options) in [
+            ("defaults", ExportOptions::default()),
+            (
+                "typetree-json",
+                ExportOptions {
+                    mode: ExportMode::TypeTreeJson,
+                    filename_format: FilenameFormat::AssetNamePathId,
+                    ..ExportOptions::default()
+                },
+            ),
+            (
+                "dump-text",
+                ExportOptions {
+                    mode: ExportMode::DumpText,
+                    ..ExportOptions::default()
+                },
+            ),
+            // Runs out part-way: which objects still fit depends on every
+            // object before them having been charged first.
+            (
+                "output-budget",
+                ExportOptions {
+                    maximum_total_output_bytes: 600,
+                    ..ExportOptions::default()
+                },
+            ),
+            // Per-object limits fail inside the encoder.
+            (
+                "encoder-limits",
+                ExportOptions {
+                    maximum_texture_output_bytes: 16,
+                    maximum_mesh_output_bytes: 16,
+                    maximum_type_tree_json_bytes: 8,
+                    ..ExportOptions::default()
+                },
+            ),
+            // Aborts the whole export part-way.
+            (
+                "metadata-budget",
+                ExportOptions {
+                    maximum_metadata_bytes: 700,
+                    ..ExportOptions::default()
+                },
+            ),
+        ] {
+            let serial = export_outcome(&collection, "unity-rs-export-serial", options);
+            if name == "defaults" {
+                let report = serial.0.as_ref().unwrap();
+                assert!(report.exported.len() >= 24, "{report:?}");
+                assert!(!report.unsupported.is_empty() || !report.failures.is_empty());
+            }
+            if name == "metadata-budget" {
+                assert!(
+                    serial.0.is_err(),
+                    "the budget did not abort: {:?}",
+                    serial.0
+                );
+            }
+            if matches!(name, "output-budget" | "encoder-limits") {
+                let report = serial.0.as_ref().unwrap();
+                assert!(!report.failures.is_empty() && !report.exported.is_empty());
+            }
+            for jobs in [0, 2, 5, 64] {
+                let parallel = export_outcome(
+                    &collection,
+                    "unity-rs-export-parallel",
+                    ExportOptions {
+                        jobs,
+                        sync_files: jobs == 2,
+                        ..options
+                    },
+                );
+                assert_eq!(parallel.0, serial.0, "{name} report with {jobs} jobs");
+                assert_eq!(parallel.1, serial.1, "{name} files with {jobs} jobs");
+            }
+        }
+    }
+
+    #[test]
+    fn a_payload_too_large_to_encode_ahead_is_given_back_for_streaming() {
+        let mut buffer = EncodeBuffer::new(8);
+        buffer.write_all(b"12345").unwrap();
+        buffer.write_all(b"678").unwrap();
+        assert!(!buffer.abandoned);
+        assert_eq!(buffer.bytes, b"12345678");
+        // One byte over: the bytes are dropped rather than kept half-written,
+        // and nothing written afterwards is accepted either.
+        assert!(buffer.write_all(b"9").is_err());
+        assert!(buffer.abandoned);
+        assert!(buffer.bytes.is_empty());
+        assert!(buffer.write_all(b"1").is_err());
+        assert!(buffer.bytes.is_empty());
     }
 
     #[test]

@@ -1002,6 +1002,14 @@ pub struct ExportConfiguration {
     pub overwrite_existing: Option<bool>,
     pub restore_text_asset_extension: Option<bool>,
     pub pretty_json: Option<bool>,
+    /// Worker threads that decode and encode objects, 0 through 256. `1`,
+    /// the default, uses none; `0` uses one per core the machine reports.
+    /// Names, the report and every output byte are the same at any setting.
+    pub jobs: Option<u32>,
+    /// Flush every exported file to stable storage before publishing it.
+    /// Off by default: it costs one device flush per file. Publication is
+    /// atomic and no-clobber either way.
+    pub sync_files: Option<bool>,
     pub maximum_objects: Option<u32>,
     pub maximum_total_output_bytes: Option<i64>,
     pub maximum_metadata_bytes: Option<i64>,
@@ -1160,8 +1168,23 @@ fn export_configuration(options: Option<ExportConfiguration>) -> Result<CoreExpo
         .restore_text_asset_extension
         .unwrap_or(defaults.restore_text_asset_extension);
     configured.pretty_json = options.pretty_json.unwrap_or(defaults.pretty_json);
+    if let Some(jobs) = options.jobs {
+        configured.jobs = usize::try_from(jobs)
+            .ok()
+            .filter(|jobs| *jobs <= MAXIMUM_EXPORT_JOBS)
+            .ok_or_else(|| {
+                invalid_arg(format!(
+                    "jobs {jobs} is outside the supported range 0 through {MAXIMUM_EXPORT_JOBS}"
+                ))
+            })?;
+    }
+    configured.sync_files = options.sync_files.unwrap_or(defaults.sync_files);
     Ok(configured)
 }
+
+/// The most export worker threads a caller may ask for, which is also the
+/// most Core starts.
+const MAXIMUM_EXPORT_JOBS: usize = 256;
 
 fn apply_export_limits(
     options: &ExportConfiguration,
@@ -6616,6 +6639,8 @@ mod tests {
             overwrite_existing: None,
             restore_text_asset_extension: None,
             pretty_json: None,
+            jobs: None,
+            sync_files: None,
             maximum_objects: None,
             maximum_total_output_bytes: None,
             maximum_metadata_bytes: None,
