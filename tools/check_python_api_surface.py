@@ -570,7 +570,8 @@ def validate_core_mapping(core_source: str, stub_source: str) -> tuple[int, int]
     return len(core), len(INTENTIONAL_RUST_ONLY)
 
 
-_RUST_IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
+# Rust identifiers may be Unicode (XID); `[^\W\d]` is a Unicode letter or `_`.
+_RUST_IDENTIFIER = re.compile(r"[^\W\d]\w*")
 
 
 def _public_declaration_names(source: str) -> set[str]:
@@ -631,11 +632,11 @@ def validate_audit_api_disposition(
 
 
 _SNAPSHOT_DECLARATION = re.compile(
-    r"^\s*pub\s+(?:const\s+)?(?:fn|struct|enum)\s+([A-Za-z_]\w*)"
+    r"^\s*pub\s+(?:const\s+)?(?:fn|struct|enum)\s+([^\W\d]\w*)"
 )
 # A top-level inherent or trait impl; the owner is the implementing type.
 _IMPL_HEADER = re.compile(
-    r"^impl(?:<[^>]*>)?\s+(?:[A-Za-z_][\w:]*(?:<[^>]*>)?\s+for\s+)?([A-Za-z_]\w*)"
+    r"^impl(?:<[^>]*>)?\s+(?:[^\W\d][\w:]*(?:<[^>]*>)?\s+for\s+)?([^\W\d]\w*)"
 )
 
 

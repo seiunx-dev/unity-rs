@@ -347,5 +347,26 @@ class PythonApiSurfaceAuditTests(unittest.TestCase):
                         check_python_api_surface.CORE_AUDIT_BUNDLE_RUST_ONLY_DISPOSITION,
                     )
 
+    def test_audit_declaration_scan_keeps_unicode_identifiers(self) -> None:
+        audit = check_python_api_surface.CORE_AUDIT_SOURCE.read_text(encoding="utf-8")
+        bundle = check_python_api_surface.CORE_BUNDLE_SOURCE.read_text(encoding="utf-8")
+        lib = check_python_api_surface.CORE_LIB_SOURCE.read_text(encoding="utf-8")
+        for declaration, name in (
+            ("pub struct \u00c9vidence {}\n", "\u00c9vidence"),
+            ("pub struct \u00c9vidence;\n", "\u00c9vidence"),
+            ("pub fn _private_looking() {}\n", "_private_looking"),
+        ):
+            with self.subTest(declaration=declaration):
+                with self.assertRaisesRegex(
+                    check_python_api_surface.AuditError, rf"unclassified: \['{name}'\]"
+                ):
+                    check_python_api_surface.validate_audit_api_disposition(
+                        audit + "\n" + declaration,
+                        bundle,
+                        lib,
+                        check_python_api_surface.CORE_AUDIT_RUST_ONLY_DISPOSITION,
+                        check_python_api_surface.CORE_AUDIT_BUNDLE_RUST_ONLY_DISPOSITION,
+                    )
+
 if __name__ == "__main__":
     unittest.main()
