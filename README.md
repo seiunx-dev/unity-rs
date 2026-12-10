@@ -118,6 +118,16 @@ Use `cargo run -p unity-rs-cli -- --help` or
 `cargo run -p unity-rs-cli -- <command> --help` for complete options and
 budgets.
 
+`export` decodes and encodes on one worker thread per core; `--jobs <N>` sets
+the count and `--jobs 1` uses none. File names, the report and every output
+byte are the same at any setting. PNG effort is yours to choose with
+`--png-compression <fast|default|best|0-9>`: `default` stays the default, and
+`fast` writes files about 18% larger in a fifth of the CPU time on a texture
+corpus. Each file is still published atomically, and never over an existing
+one unless `--overwrite` says so, but its contents are no longer flushed to
+stable storage first. `--fsync` restores that per-file flush; it costs one
+device flush per exported file and does not sync the directory.
+
 ### Python
 
 Build the abi3 extension from the checkout:

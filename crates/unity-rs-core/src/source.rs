@@ -8,6 +8,15 @@ use std::sync::Mutex;
 
 use crate::{Error, Result};
 
+/// How far a [`RegionCursor`] reads ahead of a small read on a source that
+/// does not say otherwise.
+///
+/// A parser asks for one field at a time, and on a file each of those was its
+/// own `pread`: opening one 120 MB serialized file made 4.7 million of them.
+/// 32 KiB turns a run of fields into one call while staying small enough that
+/// a cursor opened for a single probe wastes little.
+const DEFAULT_READ_AHEAD_BYTES: usize = 32 * 1024;
+
 /// Random-access byte source used by parsers and lazy asset payloads.
 pub trait Source: Send + Sync {
     fn len(&self) -> u64;
@@ -16,6 +25,17 @@ pub trait Source: Send + Sync {
 
     fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// The most bytes a [`RegionCursor`] should fetch in one call when it is
+    /// asked for fewer, so that the small sequential reads of a parser share
+    /// one `read_exact_at`. 32 KiB unless a source says otherwise.
+    ///
+    /// Zero turns read-ahead off, which is right for a source whose reads are
+    /// already no more than a copy. The bytes of a source never change, so
+    /// reading ahead cannot return different data; it only reads sooner.
+    fn read_ahead_bytes(&self) -> usize {
+        DEFAULT_READ_AHEAD_BYTES
     }
 }
 
@@ -130,8 +150,11 @@ impl Region {
     #[must_use]
     pub fn cursor(&self) -> RegionCursor {
         RegionCursor {
+            read_ahead: self.source.read_ahead_bytes(),
             region: self.clone(),
             position: 0,
+            buffer: Vec::new(),
+            buffer_offset: 0,
         }
     }
 
@@ -227,9 +250,21 @@ impl PartialEq for Region {
 
 impl Eq for Region {}
 
+/// A sequential reader over a [`Region`].
+///
+/// Reads smaller than the source's [`Source::read_ahead_bytes`] are served
+/// from one buffered window, so a parser's field-sized reads do not each
+/// reach the source. Seeking only moves the position: a window that still
+/// covers the new position keeps being used.
 pub struct RegionCursor {
     region: Region,
     position: u64,
+    /// Zero when the source asked for no read-ahead, or once a window could
+    /// not be filled and the cursor went back to exact reads.
+    read_ahead: usize,
+    /// Region bytes `buffer_offset..buffer_offset + buffer.len()`.
+    buffer: Vec<u8>,
+    buffer_offset: u64,
 }
 
 impl RegionCursor {
@@ -242,6 +277,41 @@ impl RegionCursor {
     pub const fn position(&self) -> u64 {
         self.position
     }
+
+    /// The buffered bytes at the current position, if the window covers it.
+    fn buffered(&self) -> Option<&[u8]> {
+        let skip = usize::try_from(self.position.checked_sub(self.buffer_offset)?).ok()?;
+        self.buffer.get(skip..).filter(|bytes| !bytes.is_empty())
+    }
+
+    /// Reads a window starting at the current position.
+    ///
+    /// `false` leaves the cursor unbuffered. The caller then reads exactly
+    /// what was asked for, so a window that cannot be allocated or read never
+    /// fails a read the source could have served, and never changes which
+    /// error that read reports.
+    fn fill(&mut self, remaining: u64) -> bool {
+        let length = usize::try_from(remaining)
+            .unwrap_or(usize::MAX)
+            .min(self.read_ahead);
+        self.buffer.clear();
+        if self.buffer.try_reserve_exact(length).is_err() {
+            self.read_ahead = 0;
+            return false;
+        }
+        self.buffer.resize(length, 0);
+        if self
+            .region
+            .read_exact_at_io(self.position, &mut self.buffer)
+            .is_err()
+        {
+            self.buffer = Vec::new();
+            self.read_ahead = 0;
+            return false;
+        }
+        self.buffer_offset = self.position;
+        true
+    }
 }
 
 impl Read for RegionCursor {
@@ -251,6 +321,15 @@ impl Read for RegionCursor {
             .expect("read count is bounded by the output slice");
         if count == 0 {
             return Ok(0);
+        }
+        // A read at least as large as the window gains nothing from passing
+        // through it, and would cost a second copy.
+        if count < self.read_ahead && (self.buffered().is_some() || self.fill(remaining)) {
+            let buffered = self.buffered().expect("the window covers the position");
+            let count = count.min(buffered.len());
+            output[..count].copy_from_slice(&buffered[..count]);
+            self.position += u64::try_from(count).expect("read count fits in u64");
+            return Ok(count);
         }
         self.region
             .read_exact_at_io(self.position, &mut output[..count])?;
@@ -369,6 +448,11 @@ impl<B: AsRef<[u8]> + Send + Sync> Source for MemorySource<B> {
         output.copy_from_slice(source);
         Ok(())
     }
+
+    /// A read here is already a bounds check and a copy.
+    fn read_ahead_bytes(&self) -> usize {
+        0
+    }
 }
 
 struct SourceSegment {
@@ -403,16 +487,21 @@ pub(crate) fn check_source_read(
 struct SegmentedSource {
     segments: Vec<SourceSegment>,
     length: u64,
+    /// The largest read-ahead any segment's source asks for: a window is
+    /// worth having as soon as one segment is not memory.
+    read_ahead: usize,
 }
 
 impl SegmentedSource {
     fn new(regions: Vec<Region>, maximum_length: u64) -> Result<Self> {
         let mut length = 0_u64;
+        let mut read_ahead = 0_usize;
         let mut segments = Vec::new();
         segments.try_reserve_exact(regions.len()).map_err(|error| {
             Error::invalid_data(format!("cannot allocate segmented source table: {error}"))
         })?;
         for region in regions {
+            read_ahead = read_ahead.max(region.source.read_ahead_bytes());
             let start = length;
             length = length
                 .checked_add(region.len())
@@ -424,13 +513,21 @@ impl SegmentedSource {
             }
             segments.push(SourceSegment { start, region });
         }
-        Ok(Self { segments, length })
+        Ok(Self {
+            segments,
+            length,
+            read_ahead,
+        })
     }
 }
 
 impl Source for SegmentedSource {
     fn len(&self) -> u64 {
         self.length
+    }
+
+    fn read_ahead_bytes(&self) -> usize {
+        self.read_ahead
     }
 
     fn read_exact_at(&self, offset: u64, output: &mut [u8]) -> io::Result<()> {
@@ -500,9 +597,215 @@ impl Source for SegmentedSource {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::{self, Read, Seek, SeekFrom};
+    use std::sync::{Arc, Mutex};
 
-    use super::Region;
+    use super::{DEFAULT_READ_AHEAD_BYTES, Region, Source};
+
+    /// Bytes behind a [`Source`] that records every read, reads ahead by
+    /// `read_ahead`, and refuses any read reaching `fails_from`.
+    struct RecordingSource {
+        bytes: Vec<u8>,
+        read_ahead: usize,
+        fails_from: u64,
+        reads: Mutex<Vec<(u64, usize)>>,
+    }
+
+    impl RecordingSource {
+        fn region(bytes: Vec<u8>, read_ahead: usize, fails_from: u64) -> (Arc<Self>, Region) {
+            let length = bytes.len() as u64;
+            let source = Arc::new(Self {
+                bytes,
+                read_ahead,
+                fails_from,
+                reads: Mutex::new(Vec::new()),
+            });
+            let region = Region::new(source.clone(), 0, length).unwrap();
+            (source, region)
+        }
+
+        fn take_reads(&self) -> Vec<(u64, usize)> {
+            std::mem::take(&mut *self.reads.lock().unwrap())
+        }
+    }
+
+    impl Source for RecordingSource {
+        fn len(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+
+        fn read_exact_at(&self, offset: u64, output: &mut [u8]) -> io::Result<()> {
+            self.reads.lock().unwrap().push((offset, output.len()));
+            if offset + output.len() as u64 > self.fails_from {
+                return Err(io::Error::other("this part of the source cannot be read"));
+            }
+            let start = usize::try_from(offset).unwrap();
+            output.copy_from_slice(&self.bytes[start..start + output.len()]);
+            Ok(())
+        }
+
+        fn read_ahead_bytes(&self) -> usize {
+            self.read_ahead
+        }
+    }
+
+    fn pattern(length: usize) -> Vec<u8> {
+        (0..length)
+            .map(|index| u8::try_from(index * 31 % 251).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn small_sequential_reads_share_one_source_read() {
+        let bytes = pattern(100);
+        let (source, region) = RecordingSource::region(bytes.clone(), 16, u64::MAX);
+        let mut cursor = region.cursor();
+        let mut field = [0_u8; 4];
+        for index in 0..4 {
+            cursor.read_exact(&mut field).unwrap();
+            assert_eq!(field, bytes[index * 4..index * 4 + 4]);
+        }
+        assert_eq!(source.take_reads(), [(0, 16)]);
+
+        // Seeking inside the window, in either direction, reads nothing.
+        cursor.seek(SeekFrom::Start(2)).unwrap();
+        cursor.read_exact(&mut field).unwrap();
+        assert_eq!(field, bytes[2..6]);
+        cursor.seek(SeekFrom::Current(6)).unwrap();
+        cursor.read_exact(&mut field).unwrap();
+        assert_eq!(field, bytes[12..16]);
+        assert!(source.take_reads().is_empty());
+
+        // A read that starts inside the window and runs past it takes what
+        // the window has, then the next window.
+        cursor.seek(SeekFrom::Start(14)).unwrap();
+        cursor.read_exact(&mut field).unwrap();
+        assert_eq!(field, bytes[14..18]);
+        assert_eq!(source.take_reads(), [(16, 16)]);
+
+        // A read no smaller than the window goes straight to the source and
+        // leaves the window where it was.
+        let mut large = [0_u8; 16];
+        cursor.seek(SeekFrom::Start(40)).unwrap();
+        cursor.read_exact(&mut large).unwrap();
+        assert_eq!(large, bytes[40..56]);
+        assert_eq!(source.take_reads(), [(40, 16)]);
+        cursor.seek(SeekFrom::Start(20)).unwrap();
+        cursor.read_exact(&mut field).unwrap();
+        assert_eq!(field, bytes[20..24]);
+        assert!(source.take_reads().is_empty());
+
+        // The last window stops at the end of the region.
+        cursor.seek(SeekFrom::Start(94)).unwrap();
+        let mut tail = Vec::new();
+        cursor.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail, bytes[94..]);
+        assert_eq!(source.take_reads(), [(94, 6)]);
+        assert_eq!(cursor.read(&mut field).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_window_never_reaches_outside_its_subregion() {
+        let bytes = pattern(64);
+        let (source, root) = RecordingSource::region(bytes.clone(), 32, u64::MAX);
+        let region = root.subregion(10, 12).unwrap();
+        let mut cursor = region.cursor();
+        let mut field = [0_u8; 4];
+        cursor.read_exact(&mut field).unwrap();
+        assert_eq!(field, bytes[10..14]);
+        assert_eq!(source.take_reads(), [(10, 12)]);
+        let mut rest = Vec::new();
+        cursor.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, bytes[14..22]);
+        assert!(source.take_reads().is_empty());
+    }
+
+    #[test]
+    fn a_window_that_cannot_be_read_does_not_fail_a_read_that_can() {
+        // Bytes 0..8 are readable and the rest is not. Without read-ahead a
+        // parser reading the first eight bytes succeeds, so with it that
+        // parser must still succeed, and a read of the bad part must report
+        // the source's own error.
+        let bytes = pattern(64);
+        let (source, region) = RecordingSource::region(bytes.clone(), 32, 8);
+        let mut cursor = region.cursor();
+        let mut field = [0_u8; 4];
+        cursor.read_exact(&mut field).unwrap();
+        assert_eq!(field, bytes[..4]);
+        // The window was tried once, then the exact read.
+        assert_eq!(source.take_reads(), [(0, 32), (0, 4)]);
+        cursor.read_exact(&mut field).unwrap();
+        assert_eq!(field, bytes[4..8]);
+        assert_eq!(source.take_reads(), [(4, 4)]);
+        let error = cursor.read_exact(&mut field).unwrap_err();
+        assert!(error.to_string().contains("cannot be read"), "{error}");
+        assert_eq!(cursor.position(), 8);
+    }
+
+    #[test]
+    fn buffered_and_unbuffered_cursors_read_the_same_bytes() {
+        let bytes = pattern(5000);
+        let (_, buffered) = RecordingSource::region(bytes.clone(), 97, u64::MAX);
+        let (_, direct) = RecordingSource::region(bytes, 0, u64::MAX);
+        let mut left = buffered.cursor();
+        let mut right = direct.cursor();
+        // A fixed pseudo-random walk of seeks and reads of every size class.
+        let mut state = 0x9E37_79B9_u32;
+        for _ in 0..4000 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let length = (state >> 8) as usize % 220;
+            if state % 5 == 0 {
+                let target = u64::from(state >> 12) % 5001;
+                assert_eq!(
+                    left.seek(SeekFrom::Start(target)).unwrap(),
+                    right.seek(SeekFrom::Start(target)).unwrap()
+                );
+            }
+            let mut a = vec![0_u8; length];
+            let mut b = vec![0_u8; length];
+            let read_a = read_fully(&mut left, &mut a);
+            let read_b = read_fully(&mut right, &mut b);
+            assert_eq!(read_a, read_b);
+            assert_eq!(a, b);
+            assert_eq!(left.position(), right.position());
+        }
+    }
+
+    fn read_fully(reader: &mut impl Read, output: &mut [u8]) -> usize {
+        let mut total = 0;
+        while total < output.len() {
+            match reader.read(&mut output[total..]).unwrap() {
+                0 => break,
+                count => total += count,
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn only_sources_that_pay_per_read_ask_for_read_ahead() {
+        let memory = Region::from_bytes(pattern(64));
+        assert_eq!(memory.source.read_ahead_bytes(), 0);
+        let (_, recorded) = RecordingSource::region(pattern(64), 16, u64::MAX);
+        // A concatenation reads ahead as soon as one of its parts would.
+        let mixed = Region::concatenate(vec![memory.clone(), recorded], u64::MAX).unwrap();
+        assert_eq!(mixed.source.read_ahead_bytes(), 16);
+        let memory_only = Region::concatenate(vec![memory.clone(), memory], u64::MAX).unwrap();
+        assert_eq!(memory_only.source.read_ahead_bytes(), 0);
+
+        let path = std::env::temp_dir().join(format!(
+            "unity-rs-read-ahead-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, pattern(64)).unwrap();
+        let file = Region::from_file(&path).unwrap();
+        assert_eq!(file.source.read_ahead_bytes(), DEFAULT_READ_AHEAD_BYTES);
+        let mut bytes = Vec::new();
+        file.cursor().read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, pattern(64));
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn subregions_and_cursors_are_strictly_bounded() {

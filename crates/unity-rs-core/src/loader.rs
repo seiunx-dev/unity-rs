@@ -2731,11 +2731,21 @@ fn prepare_single_file_input(
     budget: &mut AssetLoadBudget,
 ) -> Result<Vec<(LoadPath, Region)>> {
     let Some(base) = split_base_path(path) else {
-        let mut inputs = vec![(
-            LoadPath::from_path(path, limits, budget)?,
-            Region::from_file(path)?,
-        )];
-        inputs.extend(companion_resource_inputs(path, limits, budget)?);
+        let load_path = LoadPath::from_path(path, limits, budget)?;
+        let region = Region::from_file(path)?;
+        // A bundle carries its streamed data as its own entries, and Unity
+        // writes no companion named after one, so there is nothing beside it
+        // to find. Looking anyway read the whole parent directory for every
+        // bundle opened: 966 small bundles took 1.6 s to open that way and
+        // 0.11 s without it.
+        // A header that cannot be read here is left for the load itself to
+        // report, under whatever the caller's policy for unreadable inputs is.
+        let self_contained = detect_region(&region)
+            .is_ok_and(|detection| detection.file_type == FileType::BundleFile);
+        let mut inputs = vec![(load_path, region)];
+        if !self_contained {
+            inputs.extend(companion_resource_inputs(path, limits, budget)?);
+        }
         return Ok(inputs);
     };
     if base.is_file() {
@@ -2955,9 +2965,26 @@ fn strip_archive_prefix(mut path: &str) -> &str {
     path
 }
 
+/// The file name a `PPtr` or a container entry refers to a file by: whatever
+/// follows the last `::`, `/` or `\\` of its path.
+///
+/// One pass from the end, because this runs for every comparison of every
+/// cross-file reference lookup, and splitting on `"::"` first set up a
+/// substring searcher on each of those calls.
 fn portable_file_name(path: &str) -> &str {
-    let component = path.rsplit_once("::").map_or(path, |(_, name)| name);
-    component.rsplit(['/', '\\']).next().unwrap_or(component)
+    let bytes = path.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 {
+        let byte = bytes[end - 1];
+        let separator =
+            matches!(byte, b'/' | b'\\') || (byte == b':' && end >= 2 && bytes[end - 2] == b':');
+        if separator {
+            // Every separator is ASCII, so this is a character boundary.
+            return &path[end..];
+        }
+        end -= 1;
+    }
+    path
 }
 
 fn compare_ascii_case_insensitive(left: &str, right: &str) -> Ordering {
@@ -3152,6 +3179,99 @@ mod tests {
         let error = AssetCollection::load_path_with_limits(&input, limits).unwrap_err();
         assert!(error.to_string().contains("exceeds 0 directories"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_bundle_named_directly_is_opened_without_reading_its_directory() {
+        // A bundle carries its streamed data inside itself, so nothing beside
+        // it can be its companion. Proving the directory is never read: with
+        // no directory budget at all, a loose file fails and a bundle loads.
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("unity-rs-bundle-alone-{unique}"));
+        fs::create_dir_all(&root).unwrap();
+        let bundle = root.join("stamp0001");
+        fs::write(&bundle, legacy_raw_bundle(&[("payload.bin", b"streamed")])).unwrap();
+        // Named as a companion of the bundle would be, were there such a thing.
+        fs::write(root.join("stamp0001.resS"), b"not this bundle's").unwrap();
+        let loose = root.join("loose.assets");
+        fs::write(&loose, b"not a serialized file, but a real one on disk").unwrap();
+        let limits = AssetLoadLimits {
+            maximum_input_directories: 0,
+            ..AssetLoadLimits::default()
+        };
+
+        let collection = AssetCollection::load_path_with_limits(&bundle, limits).unwrap();
+        let names: Vec<_> = collection
+            .resources
+            .iter()
+            .map(|resource| super::portable_file_name(&resource.path).to_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["payload.bin"],
+            "only the bundle's own entry is loaded"
+        );
+
+        let error = AssetCollection::load_path_with_limits(&loose, limits).unwrap_err();
+        assert!(
+            error.to_string().contains("exceeds 0 directories"),
+            "{error}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn portable_file_names_follow_the_last_separator_of_any_kind() {
+        // What this replaced: split at the last `::`, then at the last slash.
+        fn reference(path: &str) -> &str {
+            let component = path.rsplit_once("::").map_or(path, |(_, name)| name);
+            component.rsplit(['/', '\\']).next().unwrap_or(component)
+        }
+        for (path, name) in [
+            ("", ""),
+            ("level0", "level0"),
+            ("a/b/level0", "level0"),
+            ("a\\b\\level0", "level0"),
+            ("archive:/CAB-x/CAB-x.resS", "CAB-x.resS"),
+            ("bundle.unity3d::CAB-x", "CAB-x"),
+            ("/data/bundle::dir/inner::CAB-x", "CAB-x"),
+            ("outer::inner/CAB-x", "CAB-x"),
+            ("outer/inner::CAB-x", "CAB-x"),
+            ("trailing/", ""),
+            ("trailing::", ""),
+            ("C:\\game\\data.unity3d", "data.unity3d"),
+            ("C:name", "C:name"),
+            ("a:::b", "b"),
+            ("a::::b", "b"),
+            ("::", ""),
+            (":", ":"),
+            ("a:", "a:"),
+            ("资产/包::角色.assets", "角色.assets"),
+            ("a::b:c", "b:c"),
+        ] {
+            assert_eq!(super::portable_file_name(path), name, "{path:?}");
+            assert_eq!(super::portable_file_name(path), reference(path), "{path:?}");
+        }
+        // Every string over a small alphabet of the characters that matter.
+        let alphabet = ['a', ':', '/', '\\', 'é'];
+        let mut paths = vec![String::new()];
+        for _ in 0..6 {
+            let mut longer = Vec::new();
+            for path in &paths {
+                for character in alphabet {
+                    let mut next = path.clone();
+                    next.push(character);
+                    longer.push(next);
+                }
+            }
+            for path in &longer {
+                assert_eq!(super::portable_file_name(path), reference(path), "{path:?}");
+            }
+            paths = longer;
+        }
     }
 
     #[test]

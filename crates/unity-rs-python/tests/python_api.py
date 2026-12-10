@@ -3607,6 +3607,23 @@ def main() -> None:
         else:
             raise AssertionError("export should reject unknown PNG compression")
 
+        # Worker threads and the stable-storage flush change how an export
+        # runs, never what it writes.
+        parallel_png = texture_studio.export(
+            Path(directory) / "png-parallel-export", jobs=0, sync_files=True
+        )
+        assert parallel_png.failures == []
+        assert Path(parallel_png.exported[0]).read_bytes() == default_bytes
+        for bad_jobs in (-1, 257):
+            try:
+                texture_studio.export(
+                    Path(directory) / "png-bad-jobs", jobs=bad_jobs
+                )
+            except ValueError as error:
+                assert "jobs" in str(error)
+            else:
+                raise AssertionError("export should reject an out-of-range job count")
+
         webp_output = Path(directory) / "webp-export"
         webp_report = texture_studio.export(webp_output, image_format=" WeBp ")
         assert webp_report.failures == []

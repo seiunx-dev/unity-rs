@@ -1,6 +1,6 @@
 # unity-rs 重写进度与缺口
 
-最后更新：2026-12-09（Asia/Shanghai）
+最后更新：2026-12-10（Asia/Shanghai）
 
 本文记录 Rust 重写的交付范围、当前能力、验证证据和剩余缺口。逐格式兼容矩阵与证据维护在本文，[`README.md`](README.md) 只保留简要能力概览；私有真实游戏语料的运行方式见 [`corpus/README.md`](corpus/README.md)。
 
@@ -945,6 +945,50 @@ Python 的 wheel/sdist 发布元数据与本表统一使用 PyPI 的 Beta classi
   等于 none、default 档 Auto 严格小于 none、批量导出默认流与显式 adaptive 相等而显式 none
   改变流；CLI/Python/Node 的 `auto` 语义文档三面同改（Node `index.d.ts` 随 napi 再生）。
   fast 出厂路径（fast+Auto）字节不变，Haruki 管线无影响；
+- **导出与加载吞吐（2026-12-10）**：一轮按实测排序的性能工作，全部在 64 核 EPYC 7B13 /
+  ext4 的共享机上用同一份输入做新旧二进制 A/B，导出类对比同时比对整棵输出树的 SHA-256。
+  (1) **批量导出默认不再逐文件 `sync_all`——行为变更**：发布仍是同目录临时文件加
+  no-clobber 硬链接/rename，文件只在写完后才以最终名字出现；去掉的只是发布前对文件内容
+  的那次 `sync_all`，它每个文件一次设备 flush（它本来也不同步目录项，因此从未构成
+  「返回即掉电安全」的承诺）。67,042 个 GameObject/Transform JSON：45.0 s → 5.6 s，
+  输出树哈希相同；`ExportOptions::sync_files`（CLI `--fsync`、Python `sync_files=True`、
+  Node `syncFiles`）恢复旧行为（实测 40.6 s）。解包、模型同级贴图和 Live2D 写盘路径未动。
+  (2) **集合内并行导出**：`ExportOptions::jobs`（Core/Python/Node 默认 1 即串行，0 取
+  `available_parallelism`，上限 256；CLI 默认 0，`--jobs N` 指定）。worker 只做不依赖前序
+  状态的工作——选 payload、解码、把图像/纹理数组/TypeTree JSON 与 dump/Mesh OBJ/Shader 文本
+  编码进内存（单对象 64 MiB 封顶，超出则交还发布线程按原路径流式编码；待发布编码字节合计
+  256 MiB 封顶——达到后 worker 不再领取新对象，已在途的结果若会越过上限则整份丢弃、
+  轮到时由发布线程重做，只有发布线程正在等的那个对象豁免；窗口为每 worker 2 个对象）；
+  worker 内的 panic 由调用线程显式 join 后原样 `resume_unwind`，与串行路径一致；命名、碰撞后缀、元数据预算、输出预算、
+  发布和失败记录仍由调用线程严格按对象顺序逐个完成，编码中途失败时已产生的字节照样经过
+  输出限额写入器，因此错误优先级与串行一致。399 个包合成的单集合里 1610 张 Texture2D
+  （PNG default）：113.8 s → 16.6 s（8）/ 6.1 s（32）/ 4.8 s（64），各档输出树哈希与串行
+  相同；回归测试对默认、TypeTree JSON、dump、输出预算中途耗尽、编码器内限额、元数据预算
+  中止六种配置逐一比较 0/2/5/64 个 worker 与串行的报告和全部文件字节。小对象负载受串行
+  发布约束，并行无收益（67k JSON：5.99 s 对 6.39 s）。没有引入新依赖，用的是
+  `std::thread::scope`。
+  (3) **PNG 压缩档位保持 `default`**：档位本来就在四个交付面上可配（`--png-compression`、
+  Python `compression=`、Node `compression`，`fast|default|best|0-9`），本轮按维护者意见不改
+  默认值、不改任何默认输出字节。同一语料上 fast 档 CPU 约为 default 的五分之一、体积大
+  约 18%（22.8 s / 467 MB 对 111 s / 395 MB），与 32 个 worker 叠加为 2.0 s。
+  (4) **文件后备游标预读**：`RegionCursor` 对小于 32 KiB 的读取维护一个预读窗口，
+  `Source::read_ahead_bytes()`（新增的带默认实现的 trait 方法）让内存源和按块解码的
+  bundle 条目源返回 0 以免多一次复制；seek 仍是纯算术，窗口不越出所属 Region，窗口分配
+  或读取失败时退回逐次精确读取，不产生新的失败模式也不改变错误。120 MB、591,720 对象的
+  松散 `resources.assets`：3.0–3.4 s → 0.49–0.54 s，`pread64` 每次打开 4,676,230 → 约 33 万；
+  `globalgamemanagers.assets` 105–113 ms → 27–31 ms；整个解包目录 3.2 s → 0.6 s。
+  (5) **直接指名 bundle 时不再扫描所在目录**：伴生 `.resS`/`.resource` 发现只对松散
+  serialized file 有意义，bundle 的流数据就是它自己的条目。966 个小包逐个打开：
+  1.6 s → 0.11 s；每 200 次打开 `getdents64` 1200 → 0、`pread64` 9802 → 1002。松散文件的
+  伴生发现及其目录预算不变（原有回归保留，新增 bundle 在零目录预算下仍能加载的回归）。
+  (6) **引用解析与整条目读取**：`portable_file_name` 由 `rsplit_once("::")` 加二次切分
+  改为一次自尾向前的字节扫描（对 5 字符字母表上全部长度 ≤6 的串与旧实现逐一比对）；
+  `read_entry`/`read_entry_with_cache` 对完全落在条目内的 LZ4/LZ4HC 块直接解码进条目缓冲，
+  不再先解到独立缓冲再复制，跨条目共享的块仍走块缓存。603,587 对象的 bundle 打开
+  519–571 ms → 469–508 ms。**未做**：按名字二分的外部引用解析（本地采样仍占该打开路径
+  约 16%）和对象元数据表的 SipHash（约 7%）；后者的键是不可信 path ID，不换弱哈希。
+  同样未做的还有 fat LTO（实测仅纹理解码 −4–8%，其余在噪声内）和每文件导出目录的
+  符号链接复查缓存（去掉 fsync 后每文件约 7 次 `statx`，占比小且属于安全检查）；
 - **Python 绑定多线程（GIL）审计与大缓冲出口的解锁复制（2026-08-28）**：面向多线程
   CPython 调用方全面审计绑定的 GIL 行为：全部 `read_*`/`export`/`extract`/`encode`/构造
   入口确认在 `py.detach` 内执行重活；迭代器仅做常数级元数据查表；sprite 页缓存的

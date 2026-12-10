@@ -36,7 +36,11 @@ The first binding slice supports:
 - complete `exportWithOptions` coverage for Core's mode, filename, image,
   audio, JSON, overwrite and per-payload/aggregate budget policy, including a
   cumulative report/output-name metadata budget, while the compact
-  `export(outputRoot, overwrite?)` call remains compatible;
+  `export(outputRoot, overwrite?)` call remains compatible; `jobs` moves
+  decoding and encoding onto worker threads without changing any output byte
+  (`0` is one per core, the default `1` uses none), `compression` picks the
+  PNG effort, and `syncFiles` restores the per-file flush of contents to
+  stable storage that export no longer performs by default;
 - worker-backed caller ACL decoders for whole-scene ASCII/binary FBX and
   selected-`GameObject` FBX, with Core validating callback shape and budgets;
 - direct bounded `MonoBehaviour` JSON through an embedded Unity TypeTree, plus

@@ -4607,7 +4607,9 @@ impl PyUnityRs {
         compression=None,
         png_filter="auto",
         overwrite=false,
-        limits=None
+        limits=None,
+        jobs=1,
+        sync_files=false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn export(
@@ -4620,7 +4622,18 @@ impl PyUnityRs {
         png_filter: &str,
         overwrite: bool,
         limits: Option<PyRef<'_, PyExportLimits>>,
+        jobs: i64,
+        sync_files: bool,
     ) -> PyResult<PyExportReport> {
+        // Zero asks for one worker per core the machine reports.
+        let jobs = usize::try_from(jobs)
+            .ok()
+            .filter(|jobs| *jobs <= MAXIMUM_EXPORT_JOBS)
+            .ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "jobs {jobs} is outside the supported range 0 through {MAXIMUM_EXPORT_JOBS}"
+                ))
+            })?;
         let mode = parse_export_mode(mode)?;
         let image_format = parse_image_format(image_format)?;
         if !(1..=100).contains(&jpeg_quality) {
@@ -4653,6 +4666,8 @@ impl PyUnityRs {
             maximum_objects: limits.objects,
             maximum_total_output_bytes: limits.total_output_bytes,
             maximum_metadata_bytes: limits.metadata_bytes,
+            jobs,
+            sync_files,
             ..ExportOptions::default()
         };
         Python::attach(|py| {
@@ -6519,6 +6534,10 @@ fn parse_image_format(value: &str) -> PyResult<ImageFormat> {
         Err(unsupported_option("image format", value))
     }
 }
+
+/// The most export worker threads a caller may ask for, which is also the
+/// most Core starts.
+const MAXIMUM_EXPORT_JOBS: usize = 256;
 
 /// A PNG compression choice arriving from Python as either a named effort
 /// string or an explicit zlib level integer.
