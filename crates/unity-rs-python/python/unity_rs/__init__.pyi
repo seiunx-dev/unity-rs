@@ -1550,6 +1550,8 @@ class UnityRs:
         png_filter: str = "auto",
         overwrite: bool = False,
         limits: Optional[ExportLimits] = None,
+        jobs: int = 1,
+        sync_files: bool = False,
     ) -> ExportReport: ...
 
 def extract(

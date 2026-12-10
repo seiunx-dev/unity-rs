@@ -831,7 +831,7 @@ fn dispatch_legacy_mode(
             mode: export_mode,
             overwrite_existing,
             restore_text_asset_extension,
-            ..ExportOptions::default()
+            ..cli_export_defaults()
         };
         return Ok(CliCommand::Export(ExportCommand {
             input,
@@ -1016,6 +1016,10 @@ fn print_help(output: &mut impl Write) -> Result<()> {
          Shader, sub-programs included; the default is 4000000\n  \
          --class <ID>                  Export only this class, repeatable. IDs are the\n  \
          numbers list and export print, for example 114 for MonoBehaviour.\n  \
+         --jobs <1-256>                Worker threads that decode and encode; the default\n  \
+         is one per available core. Output is identical at any setting.\n  \
+         --fsync                       Flush each file's contents to stable storage before\n  \
+         publishing it: one device flush per file. The directory is not synced.\n  \
          --compact-json\n\n\
          Extract options:\n  --overwrite\n\n\
          Live2D export:\n  Exports only MonoBehaviours whose resolved MonoScript class is CubismMoc.\n  \
@@ -1449,8 +1453,31 @@ fn parse_extract_arguments(arguments: &[OsString]) -> Result<ExtractCommand> {
     })
 }
 
+/// The library's export defaults, except that the command line uses every
+/// core unless `--jobs` says otherwise. A library caller chooses its own
+/// thread use; someone running a command wants the export done.
+fn cli_export_defaults() -> ExportOptions {
+    ExportOptions {
+        jobs: 0,
+        ..ExportOptions::default()
+    }
+}
+
+/// Sets the export option a flag without a value names. `false` when `flag`
+/// is not one of them.
+fn apply_export_switch(options: &mut ExportOptions, flag: &str) -> bool {
+    match flag {
+        "--overwrite" => options.overwrite_existing = true,
+        "--no-restore-text-extension" => options.restore_text_asset_extension = false,
+        "--compact-json" => options.pretty_json = false,
+        "--fsync" => options.sync_files = true,
+        _ => return false,
+    }
+    true
+}
+
 fn parse_export_arguments(arguments: &[OsString]) -> Result<ExportCommand> {
-    let mut options = ExportOptions::default();
+    let mut options = cli_export_defaults();
     let mut classes = Vec::new();
     let mut positional = positional_path_table("export")?;
     let mut parse_options = true;
@@ -1465,9 +1492,11 @@ fn parse_export_arguments(arguments: &[OsString]) -> Result<ExportCommand> {
         }
         match argument.to_str() {
             Some("--") => parse_options = false,
-            Some("--overwrite") => options.overwrite_existing = true,
-            Some("--no-restore-text-extension") => options.restore_text_asset_extension = false,
-            Some("--compact-json") => options.pretty_json = false,
+            Some(flag) if apply_export_switch(&mut options, flag) => {}
+            Some("--jobs") => {
+                index += 1;
+                options.jobs = parse_jobs(required_flag_value(arguments, index, "--jobs")?)?;
+            }
             Some("--mode") => {
                 index += 1;
                 options.mode = parse_export_mode(required_flag_value(arguments, index, "--mode")?)?;
@@ -1549,6 +1578,22 @@ fn parse_export_arguments(arguments: &[OsString]) -> Result<ExportCommand> {
         options,
         classes,
     })
+}
+
+/// The most worker threads `--jobs` accepts, which is also the most the
+/// exporter starts.
+const MAXIMUM_JOBS: usize = 256;
+
+fn parse_jobs(value: &OsString) -> Result<usize> {
+    value
+        .to_str()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|jobs| (1..=MAXIMUM_JOBS).contains(jobs))
+        .ok_or_else(|| {
+            Error::invalid_data(format!(
+                "--jobs must be an integer from 1 to {MAXIMUM_JOBS}"
+            ))
+        })
 }
 
 fn parse_metadata_limit(value: &OsString) -> Result<u64> {
@@ -5290,10 +5335,15 @@ mod tests {
             "--overwrite",
             "--no-restore-text-extension",
             "--compact-json",
+            "--jobs",
+            "3",
+            "--fsync",
             "output",
         ]))
         .unwrap();
 
+        assert_eq!(command.options.jobs, 3);
+        assert!(command.options.sync_files);
         assert_eq!(command.options.mode, ExportMode::TypeTreeJson);
         assert_eq!(command.options.filename_format, FilenameFormat::PathId);
         assert_eq!(command.options.image_format, ImageFormat::Tga);
@@ -5310,6 +5360,29 @@ mod tests {
         assert!(command.options.overwrite_existing);
         assert!(!command.options.restore_text_asset_extension);
         assert!(!command.options.pretty_json);
+    }
+
+    #[test]
+    fn export_uses_every_core_and_no_file_sync_unless_told_otherwise() {
+        let command = parse_export_arguments(&arguments(&["input", "output"])).unwrap();
+        // Zero is the exporter's "as many as the machine reports".
+        assert_eq!(command.options.jobs, 0);
+        assert!(!command.options.sync_files);
+        assert_eq!(command.options.png_compression, PngCompression::Default);
+
+        let serial =
+            parse_export_arguments(&arguments(&["input", "--jobs", "1", "output"])).unwrap();
+        assert_eq!(serial.options.jobs, 1);
+
+        for bad in [
+            &["input", "--jobs", "0", "output"][..],
+            &["input", "--jobs", "257", "output"],
+            &["input", "--jobs", "many", "output"],
+            &["input", "output", "--jobs"],
+        ] {
+            let error = parse_export_arguments(&arguments(bad)).unwrap_err();
+            assert!(error.to_string().contains("--jobs"), "{error}");
+        }
     }
 
     #[test]

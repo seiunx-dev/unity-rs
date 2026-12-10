@@ -303,6 +303,11 @@ jpeg_report = studio.export("jpeg-export", image_format="jpeg", jpeg_quality=90)
 
 # The original tab-indented CRLF TypeTree text is distinct from JSON.
 dump_report = studio.export("dumped", mode="dump_text")
+
+# jobs=0 decodes and encodes on one worker thread per core (the default, 1,
+# uses none); names, the report and every output byte are the same either way.
+# compression picks the PNG effort: "fast", "default", "best" or 0 through 9.
+fast_report = studio.export("fast-export", jobs=0, compression="fast")
 ```
 
 All materializing operations accept explicit limits or use conservative
@@ -315,7 +320,10 @@ construction performed by `MonoBehaviourSchema` do too. Its Python-list length
 and cumulative UTF-8 budget are checked before copying the input; only this
 bounded conversion of the caller's Python strings and tuples remains under the
 GIL. Export never follows symbolic-link destinations and publishes files
-atomically; by default it does not overwrite existing files.
+atomically; by default it does not overwrite existing files. It does not flush
+each file's contents to stable storage unless `sync_files=True` asks for that,
+which costs one device flush per exported file and does not sync the
+directory.
 
 Caller-controlled lists are preflighted before conversion into owned Rust
 vectors. This includes in-memory file tables, schema collections, Cubism target

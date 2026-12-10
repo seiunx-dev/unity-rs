@@ -171,6 +171,8 @@ const exportOptions: ExportConfiguration = {
   overwriteExisting: false,
   restoreTextAssetExtension: true,
   prettyJson: false,
+  jobs: 0,
+  syncFiles: false,
   maximumObjects: 100,
   maximumTotalOutputBytes: 1024,
   maximumMetadataBytes: 1024,

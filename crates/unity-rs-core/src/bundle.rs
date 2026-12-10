@@ -240,6 +240,18 @@ impl BlockDecoder {
         Ok(bytes)
     }
 
+    /// Decodes one LZ4 or LZ4HC block straight into `output`, which must be
+    /// exactly the block's declared size.
+    fn decode_lz4_into(
+        &self,
+        block: &StorageBlock,
+        block_index: usize,
+        output: &mut [u8],
+    ) -> Result<()> {
+        let compressed = self.block_bytes(block, block_index)?;
+        decompress_lz4_into(&compressed, output, "UnityFS data block")
+    }
+
     /// Decodes one compressed storage block to exactly its declared size.
     /// LZHAM and unknown codes are refused as `Unsupported`, as
     /// `copy_entry` refuses them.
@@ -655,6 +667,20 @@ impl UnityFsBundle {
         output: &mut W,
         cache: &mut BlockDecodeCache,
     ) -> Result<u64> {
+        self.walk_entry_blocks(index, limit, |block, block_index, overlap, length| {
+            self.copy_block_overlap(block, block_index, overlap, length, output, cache)
+        })
+    }
+
+    /// Calls `visit` with each storage block overlapping the first `limit`
+    /// bytes of an entry, in order: the block, its index, where the overlap
+    /// starts in uncompressed bundle space, and how long it is.
+    fn walk_entry_blocks(
+        &self,
+        index: usize,
+        limit: u64,
+        mut visit: impl FnMut(&StorageBlock, usize, u64, u64) -> Result<()>,
+    ) -> Result<u64> {
         let entry = self.entries.get(index).ok_or_else(|| {
             Error::invalid_data(format!("UnityFS entry index {index} is out of range"))
         })?;
@@ -676,48 +702,7 @@ impl UnityFsBundle {
                 continue;
             }
             let length = overlap_end - overlap_start;
-            match block.compression {
-                CompressionType::None => {
-                    let source_offset = block
-                        .compressed_offset
-                        .checked_add(overlap_start - block.uncompressed_offset)
-                        .ok_or_else(|| Error::invalid_data("UnityFS source offset overflowed"))?;
-                    self.decoder
-                        .region
-                        .copy_range(source_offset, length, output)?;
-                }
-                CompressionType::Lz4 | CompressionType::Lz4Hc => {
-                    let decoded = self.decoded_block(block, block_index, cache)?;
-                    let relative_start = usize::try_from(overlap_start - block.uncompressed_offset)
-                        .map_err(|_| Error::invalid_data("UnityFS block overlap is too large"))?;
-                    let overlap_length = usize::try_from(length)
-                        .map_err(|_| Error::invalid_data("UnityFS block overlap is too large"))?;
-                    let relative_end = relative_start
-                        .checked_add(overlap_length)
-                        .ok_or_else(|| Error::invalid_data("UnityFS overlap range overflowed"))?;
-                    output.write_all(decoded.get(relative_start..relative_end).ok_or_else(
-                        || Error::invalid_data("UnityFS overlap exceeds decoded block"),
-                    )?)?;
-                }
-                CompressionType::Lzma | CompressionType::Zstd | CompressionType::Oodle => {
-                    let decoded = self.decoded_block(block, block_index, cache)?;
-                    let relative_start = usize::try_from(overlap_start - block.uncompressed_offset)
-                        .map_err(|_| Error::invalid_data("UnityFS block overlap is too large"))?;
-                    let overlap_length = usize::try_from(length)
-                        .map_err(|_| Error::invalid_data("UnityFS block overlap is too large"))?;
-                    let relative_end = relative_start
-                        .checked_add(overlap_length)
-                        .ok_or_else(|| Error::invalid_data("UnityFS overlap range overflowed"))?;
-                    output.write_all(decoded.get(relative_start..relative_end).ok_or_else(
-                        || Error::invalid_data("UnityFS overlap exceeds decoded block"),
-                    )?)?;
-                }
-                compression => {
-                    return Err(Error::unsupported(format!(
-                        "UnityFS {compression:?} data block decompression"
-                    )));
-                }
-            }
+            visit(block, block_index, overlap_start, length)?;
             written += length;
             if written >= wanted {
                 break;
@@ -731,6 +716,95 @@ impl UnityFsBundle {
             )));
         }
         Ok(written)
+    }
+
+    /// Writes the `length` bytes of `block` starting at `overlap_start`.
+    fn copy_block_overlap<W: Write>(
+        &self,
+        block: &StorageBlock,
+        block_index: usize,
+        overlap_start: u64,
+        length: u64,
+        output: &mut W,
+        cache: &mut BlockDecodeCache,
+    ) -> Result<()> {
+        match block.compression {
+            CompressionType::None => {
+                let source_offset = block
+                    .compressed_offset
+                    .checked_add(overlap_start - block.uncompressed_offset)
+                    .ok_or_else(|| Error::invalid_data("UnityFS source offset overflowed"))?;
+                self.decoder
+                    .region
+                    .copy_range(source_offset, length, output)?;
+            }
+            CompressionType::Lz4
+            | CompressionType::Lz4Hc
+            | CompressionType::Lzma
+            | CompressionType::Zstd
+            | CompressionType::Oodle => {
+                let decoded = self.decoded_block(block, block_index, cache)?;
+                let relative_start = usize::try_from(overlap_start - block.uncompressed_offset)
+                    .map_err(|_| Error::invalid_data("UnityFS block overlap is too large"))?;
+                let overlap_length = usize::try_from(length)
+                    .map_err(|_| Error::invalid_data("UnityFS block overlap is too large"))?;
+                let relative_end = relative_start
+                    .checked_add(overlap_length)
+                    .ok_or_else(|| Error::invalid_data("UnityFS overlap range overflowed"))?;
+                output.write_all(decoded.get(relative_start..relative_end).ok_or_else(
+                    || Error::invalid_data("UnityFS overlap exceeds decoded block"),
+                )?)?;
+            }
+            compression => {
+                return Err(Error::unsupported(format!(
+                    "UnityFS {compression:?} data block decompression"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads a whole entry into `bytes`, which must be empty and already hold
+    /// the entry's capacity.
+    ///
+    /// An LZ4 block lying wholly inside the entry is decoded in place at the
+    /// end of `bytes`. Going through the block cache instead decoded it into
+    /// a buffer of its own and then copied that across, and no other entry
+    /// can ask for a block this one covers completely. A block the entry only
+    /// partly covers still goes through the cache, where its neighbour finds
+    /// it.
+    fn fill_entry(
+        &self,
+        index: usize,
+        bytes: &mut Vec<u8>,
+        cache: &mut BlockDecodeCache,
+    ) -> Result<u64> {
+        self.walk_entry_blocks(index, u64::MAX, |block, block_index, overlap, length| {
+            let whole = overlap == block.uncompressed_offset
+                && length == u64::from(block.uncompressed_size);
+            let cached = cache.slot.as_ref().map(|(cached, _)| *cached) == Some(block_index);
+            if whole
+                && !cached
+                && matches!(
+                    block.compression,
+                    CompressionType::Lz4 | CompressionType::Lz4Hc
+                )
+            {
+                let start = bytes.len();
+                let end = usize::try_from(length)
+                    .ok()
+                    .and_then(|length| start.checked_add(length))
+                    .filter(|end| *end <= bytes.capacity())
+                    .ok_or_else(|| {
+                        Error::invalid_data("UnityFS entry blocks exceed its declared size")
+                    })?;
+                bytes.resize(end, 0);
+                return self
+                    .decoder
+                    .decode_lz4_into(block, block_index, &mut bytes[start..]);
+            }
+            self.copy_block_overlap(block, block_index, overlap, length, bytes, cache)
+        })
     }
 
     /// Decodes one compressed storage block, reusing the cache slot when the
@@ -764,7 +838,7 @@ impl UnityFsBundle {
         bytes.try_reserve_exact(length).map_err(|error| {
             Error::invalid_data(format!("cannot allocate UnityFS entry: {error}"))
         })?;
-        self.copy_entry(index, &mut bytes)?;
+        self.fill_entry(index, &mut bytes, &mut BlockDecodeCache::new())?;
         Ok(bytes)
     }
 
@@ -789,7 +863,7 @@ impl UnityFsBundle {
         bytes.try_reserve_exact(length).map_err(|error| {
             Error::invalid_data(format!("cannot allocate UnityFS entry: {error}"))
         })?;
-        self.copy_entry_with_cache(index, &mut bytes, cache)?;
+        self.fill_entry(index, &mut bytes, cache)?;
         Ok(bytes)
     }
 }
@@ -1036,6 +1110,12 @@ fn into_io_error(error: Error) -> io::Error {
 impl Source for EntryBlockSource {
     fn len(&self) -> u64 {
         self.length
+    }
+
+    /// A read is a copy out of a decoded block, and a window reaching past
+    /// the block a caller asked about would decode the next one for nothing.
+    fn read_ahead_bytes(&self) -> usize {
+        0
     }
 
     fn read_exact_at(&self, offset: u64, output: &mut [u8]) -> io::Result<()> {
@@ -1382,14 +1462,21 @@ fn decompress_lz4(input: &[u8], expected_size: u64, context: &str) -> Result<Vec
     // Keep the destination initialized and zeroed even though the selected
     // lz4_flex release contains the offset-validation fix from RUSTSEC-2026-0041.
     output.resize(output_length, 0);
-    let written = lz4_flex::block::decompress_into(input, &mut output)
+    decompress_lz4_into(input, &mut output, context)?;
+    Ok(output)
+}
+
+/// Decodes LZ4 block data into `output`, which the data must fill exactly.
+fn decompress_lz4_into(input: &[u8], output: &mut [u8], context: &str) -> Result<()> {
+    let written = lz4_flex::block::decompress_into(input, output)
         .map_err(|error| Error::invalid_data(format!("invalid {context} LZ4 data: {error}")))?;
-    if written != output_length {
+    if written != output.len() {
         return Err(Error::invalid_data(format!(
-            "{context} LZ4 decoder wrote {written} bytes; expected {output_length}"
+            "{context} LZ4 decoder wrote {written} bytes; expected {}",
+            output.len()
         )));
     }
-    Ok(output)
+    Ok(())
 }
 
 fn parse_blocks_info(
@@ -2224,6 +2311,98 @@ mod tests {
                 .copy_entry_prefix(9, 16, &mut Vec::new(), &mut cache)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn whole_entry_reads_match_streamed_copies_however_blocks_and_entries_align() {
+        // Five blocks of differing sizes and codecs. The entries cover a
+        // whole block, straddle block boundaries on both sides, sit inside
+        // one block, share a block with a neighbour, and are empty.
+        let raw: Vec<Vec<u8>> = [700_usize, 300, 512, 64, 900]
+            .iter()
+            .enumerate()
+            .map(|(block, length)| {
+                (0..*length)
+                    .map(|index| u8::try_from((index / 7 + block * 13) % 251).unwrap())
+                    .collect()
+            })
+            .collect();
+        let payload = raw.concat();
+        let entries = [
+            (0_u64, 700_u64, "whole-block"),
+            (700, 150, "front-of-block"),
+            (850, 662, "straddles-two-boundaries"),
+            (1512, 0, "empty"),
+            (1512, 64, "whole-small-block"),
+            (1576, 100, "inside-a-block"),
+            (1676, 800, "to-the-end"),
+        ];
+        for kinds in [
+            [CompressionType::Lz4; 5],
+            [CompressionType::Lz4Hc; 5],
+            [
+                CompressionType::Lz4,
+                CompressionType::None,
+                CompressionType::Zstd,
+                CompressionType::Lz4Hc,
+                CompressionType::Lz4,
+            ],
+        ] {
+            let bytes = make_multi_block_bundle(&blocks_with(&raw, &kinds), &entries);
+            let bundle = UnityFsBundle::open(&Region::from_bytes(bytes)).unwrap();
+            let mut shared = super::BlockDecodeCache::new();
+            for (index, (offset, size, path)) in entries.iter().enumerate() {
+                let start = usize::try_from(*offset).unwrap();
+                let expected = &payload[start..start + usize::try_from(*size).unwrap()];
+                let mut streamed = Vec::new();
+                bundle.copy_entry(index, &mut streamed).unwrap();
+                assert_eq!(streamed, expected, "{path} streamed");
+                assert_eq!(bundle.read_entry(index).unwrap(), expected, "{path} read");
+                assert_eq!(
+                    bundle.read_entry_with_cache(index, &mut shared).unwrap(),
+                    expected,
+                    "{path} read through a shared cache"
+                );
+            }
+            // In the other order, so a cached block is met before and after
+            // the entries that cover it whole.
+            for (index, (offset, size, path)) in entries.iter().enumerate().rev() {
+                let start = usize::try_from(*offset).unwrap();
+                let expected = &payload[start..start + usize::try_from(*size).unwrap()];
+                assert_eq!(
+                    bundle.read_entry_with_cache(index, &mut shared).unwrap(),
+                    expected,
+                    "{path} read backwards through a shared cache"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_corrupt_block_decoded_in_place_is_still_invalid_data() {
+        let raw = vec![(0_u32..256).flat_map(u32::to_le_bytes).collect::<Vec<u8>>()];
+        let good = make_multi_block_bundle(
+            &blocks_with(&raw, &[CompressionType::Lz4]),
+            &[(0, 1024, "entry")],
+        );
+        let bundle = UnityFsBundle::open(&Region::from_bytes(good.clone())).unwrap();
+        assert_eq!(bundle.read_entry(0).unwrap(), raw[0]);
+
+        // Cut the compressed stream short without touching the header: the
+        // block now decodes to fewer bytes than it declares.
+        let block = &bundle.blocks[0];
+        let stored_start = usize::try_from(bundle.data_offset).unwrap();
+        let stored_end = stored_start + usize::try_from(block.compressed_size).unwrap();
+        let mut corrupt = good;
+        for byte in &mut corrupt[stored_start + 4..stored_end] {
+            *byte = 0;
+        }
+        let bundle = UnityFsBundle::open(&Region::from_bytes(corrupt)).unwrap();
+        let direct = bundle.read_entry(0).unwrap_err();
+        let mut streamed = Vec::new();
+        let copied = bundle.copy_entry(0, &mut streamed).unwrap_err();
+        assert!(matches!(direct, Error::InvalidData(_)), "{direct}");
+        assert_eq!(direct.to_string(), copied.to_string());
     }
 
     /// A version 6 bundle with the given raw blocks (stored as `compression`)

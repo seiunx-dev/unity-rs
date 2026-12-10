@@ -327,6 +327,8 @@ def consume_public_api(
         compression="fast",
         png_filter="auto",
         limits=ExportLimits(maximum_metadata_bytes=268_435_456),
+        jobs=4,
+        sync_files=False,
     )
     extraction_limits = ExtractionLimits(
         maximum_total_path_bytes=67_108_864,
