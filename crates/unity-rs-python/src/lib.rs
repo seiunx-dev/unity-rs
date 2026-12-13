@@ -74,6 +74,8 @@ use unity_rs_core::texture_array::TextureArrayReadLimits;
 use unity_rs_core::unity_cn::UnityCnKey;
 use unity_rs_core::unity_version::UnityVersion;
 
+mod unityfs_snapshot;
+
 const MAXIMUM_SCHEMA_NODES: usize = 1_000_000;
 const MAXIMUM_SCHEMA_ENTRIES: usize = 100_000;
 const MAXIMUM_SCHEMA_STRING_BYTES: usize = 256 * 1024 * 1024;
@@ -7074,6 +7076,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     module.add_function(wrap_pyfunction!(extract, module)?)?;
     module.add_class::<PyUnityRs>()?;
+    unityfs_snapshot::register(module)?;
     module.add_class::<PyFileIterator>()?;
     module.add_class::<PyObjectIterator>()?;
     module.add_class::<PyResourceIterator>()?;

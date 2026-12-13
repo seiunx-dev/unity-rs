@@ -1,5 +1,5 @@
 from os import PathLike
-from typing import Callable, Iterator, Optional, Union
+from typing import Callable, Iterator, Mapping, Optional, Union
 
 OodleDecoder = Callable[[bytes, int], bytes]
 AclDecoder = Callable[
@@ -233,6 +233,115 @@ class ResourceManager:
     def path_id(self) -> int: ...
     @property
     def container(self) -> list[tuple[str, tuple[int, int]]]: ...
+
+class UnityFsLoadedEntry:
+    """Where the loader appended one root UnityFS entry.
+
+    A position, not an identity: an entry ordinal is not a ``file_index``, and
+    the row carries no path or name.
+    """
+
+    @property
+    def entry_ordinal(self) -> int: ...
+    @property
+    def entry_size(self) -> int: ...
+    @property
+    def kind(self) -> str:
+        """``"serialized_file"`` or ``"resource"``."""
+        ...
+    @property
+    def file_index(self) -> Optional[int]:
+        """The serialized-file index; ``None`` for a resource."""
+        ...
+    @property
+    def resource_index(self) -> Optional[int]:
+        """The resource index; ``None`` for a serialized file."""
+        ...
+
+class UnityFsSnapshot:
+    """One immutable, digest-verified, bounded load of a UnityFS v8 bundle.
+
+    ``studio`` is the loaded collection and ``entries`` says where each root
+    entry was appended in it. The mapping proves position only: it does not
+    resolve resources to the serialized files that reference them and asserts
+    no completeness of the bundle, any object or any AnimationClip set. No
+    method of this class or of ``studio`` rebuilds or mutates either.
+    """
+
+    @staticmethod
+    def load(
+        data: bytes,
+        expected_sha256: bytes,
+        *,
+        label: str,
+        unity_version: Optional[str] = None,
+        budget: Optional[Mapping[str, int]] = None,
+        strict_unity_versions: bool = False,
+    ) -> UnityFsSnapshot:
+        """Hash ``data``, require ``expected_sha256``, then parse those bytes.
+
+        ``budget`` can only lower a default limit; a larger value, an unknown
+        name or a non-integer raises ``ValueError``/``TypeError`` instead of
+        being clamped. Nested, wrapped and non-v8 inputs are refused, and no
+        Oodle decoder or UnityCN key is accepted. Any failure raises a
+        ``UnityFsSnapshotError`` and returns nothing.
+        """
+        ...
+    @staticmethod
+    def default_budget() -> dict[str, int]:
+        """The default limits, which are also the ceiling of every limit."""
+        ...
+    @property
+    def studio(self) -> UnityRs: ...
+    @property
+    def sha256(self) -> bytes:
+        """SHA-256 of the exact bytes that were parsed."""
+        ...
+    @property
+    def size(self) -> int: ...
+    @property
+    def entries(self) -> tuple[UnityFsLoadedEntry, ...]:
+        """One row per root entry, in entry-table order."""
+        ...
+    def file_index_for_entry(self, entry_ordinal: int) -> Optional[int]:
+        """``None`` for an out-of-range ordinal or a resource entry."""
+        ...
+    def entry_ordinal_for_file(self, file_index: int) -> Optional[int]: ...
+    @property
+    def usage(self) -> dict[str, int]:
+        """Budget consumed by this load; a fresh dictionary per access."""
+        ...
+    @property
+    def budget(self) -> dict[str, int]:
+        """The limits that applied; a fresh dictionary per access."""
+        ...
+
+class UnityFsSnapshotError(Exception):
+    """A UnityFsSnapshot.load failure that is not a bad argument."""
+
+class UnityFsDigestMismatchError(UnityFsSnapshotError):
+    expected_sha256: bytes
+    actual_sha256: bytes
+
+class UnityFsBudgetExceededError(UnityFsSnapshotError):
+    """A budget the loader charges as it works was exhausted.
+
+    ``category`` names which one. The structural limits (``maximum_metadata_bytes``,
+    ``maximum_blocks``, ``maximum_entries``) and the post-load limits
+    ``maximum_post_load_name_assignments``, ``maximum_post_load_name_bytes`` and
+    ``maximum_post_load_index_bytes`` are enforced while parsing or indexing, so
+    lowering one of those surfaces as ``UnityFsLoadError`` with
+    ``kind == "invalid_data"`` instead.
+    """
+
+    category: str
+
+class UnityFsUnsupportedInputError(UnityFsSnapshotError):
+    kind: str
+    entry_ordinal: Optional[int]
+
+class UnityFsLoadError(UnityFsSnapshotError):
+    kind: str
 
 class PreloadData:
     @property

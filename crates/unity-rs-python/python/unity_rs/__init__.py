@@ -75,6 +75,13 @@ from ._native import (
     SpriteSecondaryTexture,
     SpriteSettings,
     TexturedFbx,
+    UnityFsBudgetExceededError,
+    UnityFsDigestMismatchError,
+    UnityFsLoadError,
+    UnityFsLoadedEntry,
+    UnityFsSnapshot,
+    UnityFsSnapshotError,
+    UnityFsUnsupportedInputError,
     extract,
 )
 
@@ -159,5 +166,12 @@ __all__ = [
     "SpriteSecondaryTexture",
     "SpriteSettings",
     "TexturedFbx",
+    "UnityFsBudgetExceededError",
+    "UnityFsDigestMismatchError",
+    "UnityFsLoadError",
+    "UnityFsLoadedEntry",
+    "UnityFsSnapshot",
+    "UnityFsSnapshotError",
+    "UnityFsUnsupportedInputError",
     "extract",
 ]

@@ -10,6 +10,9 @@ The initial API supports:
 - Unity asset, bundle, web-container, split-file, and directory loading;
 - direct bounded in-memory asset, bundle, and web-container loading with
   `UnityRs.from_bytes(...)`;
+- digest-verified, budgeted loading of one owned UnityFS v8 bundle with
+  `UnityFsSnapshot.load(...)`, which also reports where each root entry was
+  appended (a position only: no resource resolution and no completeness claim);
 - deterministic lazy or bounded-paged serialized-file and object enumeration;
 - bounded pages of each serialized file's original external-reference table,
   including PPtr file IDs, paths, optional GUIDs, kinds, and prefixes;
@@ -81,6 +84,7 @@ from unity_rs import (
     ExtractionLimits,
     MonoBehaviourSchema,
     MonoBehaviourSchemas,
+    UnityFsSnapshot,
     extract,
 )
 
@@ -102,6 +106,23 @@ memory_collection = UnityRs.from_memory_files(
         ("sharedassets0.resource", downloaded_resource),
     ]
 )
+
+# One owned UnityFS v8 bundle, hashed and compared with the expected SHA-256
+# before it is parsed, under a budget that can only be lowered. Failures raise a
+# typed UnityFsSnapshotError subclass and never return a partial load. A
+# few limits (metadata bytes, blocks, entries and three post-load index limits)
+# are enforced while parsing, so they raise UnityFsLoadError rather than
+# UnityFsBudgetExceededError.
+snapshot = UnityFsSnapshot.load(
+    downloaded_bundle,
+    expected_sha256,
+    label="download.bundle",
+    unity_version="2022.3.62f1",
+    budget={"maximum_total_entry_bytes": 64 * 1024 * 1024},
+)
+for entry in snapshot.entries:
+    print(entry.entry_ordinal, entry.kind, entry.file_index, entry.resource_index)
+snapshot.studio.objects()
 
 # Oodle remains opt-in. The callback receives one compressed block and the
 # exact expected output length; returning any other type or length is rejected.

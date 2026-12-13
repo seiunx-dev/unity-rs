@@ -267,11 +267,11 @@ class PythonApiSurfaceAuditTests(unittest.TestCase):
         ):
             check_python_api_surface.validate_core_mapping(core, altered)
 
-    def test_snapshot_loader_api_must_be_classified_rust_only(self) -> None:
+    def test_snapshot_loader_api_must_be_classified(self) -> None:
         source = check_python_api_surface.CORE_SNAPSHOT_SOURCE.read_text(encoding="utf-8")
         loader = check_python_api_surface.CORE_LOADER_SOURCE.read_text(encoding="utf-8")
         lib = check_python_api_surface.CORE_LIB_SOURCE.read_text(encoding="utf-8")
-        table = check_python_api_surface.CORE_SNAPSHOT_RUST_ONLY_DISPOSITION
+        table = check_python_api_surface.CORE_SNAPSHOT_DISPOSITION
         self.assertEqual(
             check_python_api_surface.validate_snapshot_api_disposition(
                 source, loader, lib, table
@@ -291,7 +291,7 @@ class PythonApiSurfaceAuditTests(unittest.TestCase):
             check_python_api_surface.validate_snapshot_api_disposition(
                 altered, loader, lib, table
             )
-        stale = {**table, "unityfs_snapshot::RemovedType": "Rust-only stale row"}
+        stale = {**table, "unityfs_snapshot::RemovedType": "Python: stale row"}
         with self.assertRaisesRegex(
             check_python_api_surface.AuditError, r"stale: \['RemovedType'\]"
         ):
@@ -304,7 +304,7 @@ class PythonApiSurfaceAuditTests(unittest.TestCase):
         source = check_python_api_surface.CORE_SNAPSHOT_SOURCE.read_text(encoding="utf-8")
         loader = check_python_api_surface.CORE_LOADER_SOURCE.read_text(encoding="utf-8")
         lib = check_python_api_surface.CORE_LIB_SOURCE.read_text(encoding="utf-8")
-        table = check_python_api_surface.CORE_SNAPSHOT_RUST_ONLY_DISPOSITION
+        table = check_python_api_surface.CORE_SNAPSHOT_DISPOSITION
         altered = source.replace(
             "impl UnityFsSnapshotLoad {",
             "impl UnityFsRuntimeUsage {\n"
@@ -323,6 +323,131 @@ class PythonApiSurfaceAuditTests(unittest.TestCase):
             check_python_api_surface.validate_snapshot_api_disposition(
                 altered, loader, lib, table
             )
+
+    def test_snapshot_python_targets_must_exist_in_the_stub(self) -> None:
+        stub = check_python_api_surface.STUB.read_text(encoding="utf-8")
+        mapping = check_python_api_surface.CORE_SNAPSHOT_TO_PYTHON
+        self.assertEqual(
+            check_python_api_surface.validate_snapshot_python_targets(mapping, stub),
+            len(mapping),
+        )
+        altered = stub.replace(
+            "    def file_index_for_entry(", "    def renamed_file_index_for_entry(", 1
+        )
+        self.assertNotEqual(altered, stub)
+        with self.assertRaisesRegex(
+            check_python_api_surface.AuditError,
+            r"UnityFsSnapshotLoad::file_index_for_entry -> "
+            r"UnityFsSnapshot.file_index_for_entry",
+        ):
+            check_python_api_surface.validate_snapshot_python_targets(mapping, altered)
+        without_class = stub.replace("class UnityFsLoadedEntry:", "class RenamedEntry:", 1)
+        self.assertNotEqual(without_class, stub)
+        with self.assertRaisesRegex(
+            check_python_api_surface.AuditError, r"UnityFsLoadedEntry -> UnityFsLoadedEntry"
+        ):
+            check_python_api_surface.validate_snapshot_python_targets(mapping, without_class)
+
+    def test_snapshot_load_must_stay_detached(self) -> None:
+        source = check_python_api_surface.PYTHON_SNAPSHOT_BINDING.read_text(encoding="utf-8")
+        check_python_api_surface.validate_snapshot_gil_boundary(source)
+        attached = source.replace(
+            "py.detach(move || load_snapshot_parts(label, owned, expected, options))",
+            "Ok::<_, CoreSnapshotError>(load_snapshot_parts(label, owned, expected, options)?)",
+            1,
+        )
+        self.assertNotEqual(attached, source)
+        with self.assertRaisesRegex(
+            check_python_api_surface.AuditError, "does not release the GIL"
+        ):
+            check_python_api_surface.validate_snapshot_gil_boundary(attached)
+        outside = source.replace(
+            "py.detach(move || load_snapshot_parts(label, owned, expected, options))",
+            "py.detach(move || ()).pipe(|()| load_snapshot_parts(label, owned, expected, options))",
+            1,
+        )
+        self.assertNotEqual(outside, source)
+        with self.assertRaisesRegex(
+            check_python_api_surface.AuditError, "outside py.detach"
+        ):
+            check_python_api_surface.validate_snapshot_gil_boundary(outside)
+        with_token = source.replace(
+            "fn load_snapshot_parts(\n    label: String,",
+            "fn load_snapshot_parts(\n    py: Python<'_>,\n    label: String,",
+            1,
+        )
+        self.assertNotEqual(with_token, source)
+        with self.assertRaisesRegex(
+            check_python_api_surface.AuditError, "must not take a Python token"
+        ):
+            check_python_api_surface.validate_snapshot_gil_boundary(with_token)
+        reattached = source.replace(
+            "    let load = AssetCollection::load_unityfs_v8_snapshot(label, owned, expected, options)?;\n",
+            "    let load = AssetCollection::load_unityfs_v8_snapshot(label, owned, expected, options)?;\n"
+            "    Python::attach(|_| ());\n",
+            1,
+        )
+        self.assertNotEqual(reattached, source)
+        with self.assertRaisesRegex(
+            check_python_api_surface.AuditError, r"must not reach for the GIL \(Python::attach\)"
+        ):
+            check_python_api_surface.validate_snapshot_gil_boundary(reattached)
+
+    def test_only_audited_receivers_may_mutate(self) -> None:
+        sources = {
+            path.name: path.read_text(encoding="utf-8")
+            for path in sorted(check_python_api_surface.PYTHON_BINDING.parent.rglob("*.rs"))
+        }
+        self.assertIn("unityfs_snapshot.rs", sources)
+        self.assertEqual(
+            check_python_api_surface.validate_python_mutable_receivers(sources),
+            len(check_python_api_surface.MUTABLE_RECEIVERS),
+        )
+        altered = dict(sources)
+        altered["unityfs_snapshot.rs"] = sources["unityfs_snapshot.rs"].replace(
+            "    const fn size(&self) -> u64 {",
+            "    fn size(&mut self) -> u64 {",
+            1,
+        )
+        self.assertNotEqual(altered["unityfs_snapshot.rs"], sources["unityfs_snapshot.rs"])
+        with self.assertRaisesRegex(
+            check_python_api_surface.AuditError, r"outside the audited set: PyUnityFsSnapshot::size"
+        ):
+            check_python_api_surface.validate_python_mutable_receivers(altered)
+
+        for description, original, replacement, message in (
+            (
+                "a snapshot class that is not frozen",
+                '#[pyclass(name = "UnityFsSnapshot", frozen)]',
+                '#[pyclass(name = "UnityFsSnapshot")]',
+                "UnityFsSnapshot is not frozen",
+            ),
+            (
+                "a PyRefMut receiver",
+                "    const fn size(&self) -> u64 {",
+                "    fn size(slf: PyRefMut<'_, Self>) -> u64 {",
+                "mutable Python receiver",
+            ),
+            (
+                "interior mutability",
+                "struct PyUnityFsSnapshot {",
+                "struct PyUnityFsSnapshot {\n    cache: std::cell::RefCell<u8>,",
+                "interior mutability",
+            ),
+        ):
+            with self.subTest(description):
+                altered = dict(sources)
+                altered["unityfs_snapshot.rs"] = sources["unityfs_snapshot.rs"].replace(
+                    original, replacement, 1
+                )
+                self.assertNotEqual(altered["unityfs_snapshot.rs"], sources["unityfs_snapshot.rs"])
+                with self.assertRaisesRegex(check_python_api_surface.AuditError, message):
+                    check_python_api_surface.validate_python_mutable_receivers(altered)
+
+        altered = dict(sources)
+        altered["extra.rs"] = '#[pyclass(name = "Cache")]\nstruct Cache;\n'
+        with self.assertRaisesRegex(check_python_api_surface.AuditError, "Cache is not frozen"):
+            check_python_api_surface.validate_python_mutable_receivers(altered)
 
     def test_audit_declaration_scan_includes_const_functions_and_unit_structs(self) -> None:
         audit = check_python_api_surface.CORE_AUDIT_SOURCE.read_text(encoding="utf-8")
