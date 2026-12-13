@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import ast
+import gzip
+import hashlib
 import json
 import os
 import struct
@@ -8,6 +11,7 @@ import tempfile
 import threading
 import zlib
 from collections.abc import Callable
+from importlib.resources import files
 from pathlib import Path
 from typing import Optional, TypeVar
 
@@ -18,6 +22,13 @@ from unity_rs import (
     AnimatorOverrideController,
     AnimatorController,
     AssetBundle,
+    UnityFsBudgetExceededError,
+    UnityFsDigestMismatchError,
+    UnityFsLoadError,
+    UnityFsLoadedEntry,
+    UnityFsSnapshot,
+    UnityFsSnapshotError,
+    UnityFsUnsupportedInputError,
     UnityRs,
     Avatar,
     AudioClip,
@@ -2573,7 +2584,460 @@ def check_byte_array_type_tree_json() -> None:
     assert large.read_type_tree_json(0, 7) == document(",".join(chunks))
 
 
+UNITYFS_VERSION = "2022.3.62f1"
+
+
+def lz4_literals(data: bytes) -> bytes:
+    """A valid LZ4 block made only of literals."""
+
+    if len(data) < 15:
+        block = bytearray([len(data) << 4])
+    else:
+        block = bytearray([0xF0])
+        rest = len(data) - 15
+        while rest >= 255:
+            block.append(255)
+            rest -= 255
+        block.append(rest)
+    return bytes(block) + data
+
+
+def unityfs_v8_bundle(
+    entries: list[tuple[str, bytes]],
+    block_flags: Optional[list[int]] = None,
+    header_version: int = 8,
+    lz4: bool = False,
+) -> bytes:
+    """A UnityFS bundle with one block per entry, stored or LZ4 literals."""
+
+    flags = block_flags if block_flags is not None else [2 if lz4 else 0] * len(entries)
+    blocks_info = bytearray(b"\x33" * 16)
+    blocks_info.extend(struct.pack(">i", len(entries)))
+    stream = bytearray()
+    directory = bytearray()
+    offset = 0
+    for (path, payload), flag in zip(entries, flags):
+        stored = lz4_literals(payload) if lz4 else payload
+        blocks_info.extend(struct.pack(">IIH", len(payload), len(stored), flag))
+        stream.extend(stored)
+        directory.extend(struct.pack(">qqI", offset, len(payload), 0))
+        directory.extend(path.encode() + b"\0")
+        offset += len(payload)
+    blocks_info.extend(struct.pack(">i", len(entries)))
+    blocks_info.extend(directory)
+    bundle = bytearray(b"UnityFS\0")
+    bundle.extend(struct.pack(">I", header_version))
+    bundle.extend(b"unity-rs test\0")
+    bundle.extend(UNITYFS_VERSION.encode() + b"\0")
+    size_offset = len(bundle)
+    bundle.extend(bytes(8))
+    bundle.extend(struct.pack(">III", len(blocks_info), len(blocks_info), 0))
+    while len(bundle) % 16:
+        bundle.append(0)
+    bundle.extend(blocks_info)
+    bundle.extend(stream)
+    bundle[size_offset : size_offset + 8] = struct.pack(">q", len(bundle))
+    return bytes(bundle)
+
+
+def sha256_bytes(data: bytes) -> bytes:
+    return hashlib.sha256(data).digest()
+
+
+def studio_signature(studio: UnityRs) -> tuple[object, ...]:
+    return (
+        [(f.index, f.path, f.unity_version, f.object_count) for f in studio.files()],
+        [
+            (
+                o.file_index,
+                o.object_index,
+                o.source_path,
+                o.path_id,
+                o.class_id,
+                o.byte_size,
+                o.name,
+                o.container,
+            )
+            for o in studio.objects()
+        ],
+        [(r.index, r.path, r.byte_size) for r in studio.resources()],
+    )
+
+
+def stub_exception_attributes(class_name: str) -> set[str]:
+    """Instance attributes the installed stub declares on one exception class."""
+
+    stub = (files("unity_rs") / "__init__.pyi").read_text(encoding="utf-8")
+    declaration = next(
+        node
+        for node in ast.parse(stub).body
+        if isinstance(node, ast.ClassDef) and node.name == class_name
+    )
+    return {
+        member.target.id
+        for member in declaration.body
+        if isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name)
+    }
+
+
+def expect_raises(
+    exception: type, operation: Callable[[], object], fragment: str = ""
+) -> BaseException:
+    try:
+        operation()
+    except exception as error:
+        assert fragment in str(error), (fragment, str(error))
+        return error
+    raise AssertionError(f"expected {exception.__name__}")
+
+
+def check_unityfs_snapshot() -> None:
+    resource = (b"opaque-resource-bytes." * 8)[:150]
+    later_resource = (b"another-opaque-blob." * 6)[:90]
+    serialized = synthetic_text_asset()
+    entries = [
+        ("CAB-0/resource.resS", resource),
+        ("CAB-0/first", serialized),
+        ("CAB-0/second", serialized),
+        ("CAB-0/later.resS", later_resource),
+    ]
+    bundle = unityfs_v8_bundle(entries)
+    digest = sha256_bytes(bundle)
+
+    def load(data: bytes = bundle, expected: bytes = digest, **options: object) -> UnityFsSnapshot:
+        options.setdefault("label", "root.bundle")
+        options.setdefault("unity_version", UNITYFS_VERSION)
+        return UnityFsSnapshot.load(data, expected, **options)  # type: ignore[arg-type]
+
+    snapshot = load()
+    assert isinstance(snapshot, UnityFsSnapshot)
+    assert snapshot.sha256 == digest and snapshot.size == len(bundle)
+    rows = snapshot.entries
+    assert isinstance(rows, tuple) and all(isinstance(row, UnityFsLoadedEntry) for row in rows)
+    # Entry ordinals are positions in the root table; file indexes count only
+    # serialized files, so the two diverge as soon as a resource comes first.
+    assert [
+        (r.entry_ordinal, r.entry_size, r.kind, r.file_index, r.resource_index) for r in rows
+    ] == [
+        (0, len(resource), "resource", None, 0),
+        (1, len(serialized), "serialized_file", 0, None),
+        (2, len(serialized), "serialized_file", 1, None),
+        (3, len(later_resource), "resource", None, 1),
+    ]
+    assert [snapshot.file_index_for_entry(i) for i in (0, 1, 2, 3, 4, 10**6)] == [
+        None, 0, 1, None, None, None,
+    ]
+    assert [snapshot.entry_ordinal_for_file(i) for i in (0, 1, 2, 10**6)] == [
+        1, 2, None, None,
+    ]
+    assert snapshot.studio.file_count == 2 and snapshot.studio.resource_count == 2
+    assert repr(rows[3]) == (
+        "UnityFsLoadedEntry(entry_ordinal=3, entry_size=90, kind='resource', "
+        "file_index=None, resource_index=1)"
+    )
+    assert repr(rows[1]).endswith("file_index=0, resource_index=None)")
+    expect_raises(OverflowError, lambda: snapshot.file_index_for_entry(-1))
+    expect_raises(OverflowError, lambda: snapshot.entry_ordinal_for_file(-1))
+    assert snapshot.studio is snapshot.studio and snapshot.entries is snapshot.entries
+
+    # The snapshot's studio is the ordinary loader's collection for the same
+    # bytes, so the mapping describes exactly what an ordinary load would give.
+    ordinary = UnityRs.from_bytes(bundle, name="root.bundle", unity_version=UNITYFS_VERSION)
+    assert studio_signature(snapshot.studio) == studio_signature(ordinary)
+    for path_id in (7,):
+        for file_index in (0, 1):
+            assert snapshot.studio.read_text(file_index, path_id) == ordinary.read_text(
+                file_index, path_id
+            ) == b"hello python"
+            assert snapshot.studio.read_raw(file_index, path_id) == ordinary.read_raw(
+                file_index, path_id
+            )
+
+    # unity_version and strict_unity_versions reach the loader exactly as they
+    # do for the ordinary constructor: a stripped file takes the override, and
+    # the same shader reads differently under each setting.
+    stripped_shader = unityfs_v8_bundle(
+        [("CAB-0/shader", synthetic_unity6_shader(unity_version="0.0.0"))]
+    )
+    stripped_digest = sha256_bytes(stripped_shader)
+
+    def shader_outcome(studio: UnityRs) -> tuple[str, object]:
+        try:
+            return ("ok", studio.read_shader(0, 7))
+        except NotImplementedError as error:
+            return ("NotImplementedError", str(error))
+
+    outcomes = {}
+    for override in (None, "7000.0.0f1", "6000.2.0f1"):
+        for strict in (False, True):
+            via_snapshot = load(
+                stripped_shader,
+                stripped_digest,
+                unity_version=override,
+                strict_unity_versions=strict,
+            ).studio
+            via_ordinary = UnityRs.from_bytes(
+                stripped_shader,
+                name="root.bundle",
+                unity_version=override,
+                strict_unity_versions=strict,
+            )
+            outcomes[(override, strict)] = shader_outcome(via_ordinary)
+            assert shader_outcome(via_snapshot) == outcomes[(override, strict)]
+    assert outcomes[(None, False)][0] == "ok"
+    assert outcomes[("6000.2.0f1", True)][0] == "ok"
+    assert "above the verified range" in str(outcomes[("7000.0.0f1", False)][1])
+    assert "Shader serialization version" in str(outcomes[("7000.0.0f1", True)][1])
+
+    usage = snapshot.usage
+    assert set(usage) == {
+        "entry_bytes", "objects", "post_load_object_bytes", "block_compressed_bytes",
+        "block_decompressed_bytes", "block_attempts", "block_checks",
+        "serialized_metadata_bytes", "serialized_parser_allocation_bytes",
+        "omitted_sprite_atlases",
+    }
+    assert all(type(value) is int for value in usage.values())
+    # Each figure is tied to something observable on the load itself. The
+    # blocks are stored, so compressed and decompressed bytes agree.
+    entry_total = len(resource) + len(later_resource) + 2 * len(serialized)
+    metadata_size = struct.unpack(">I", serialized[20:24])[0]
+    assert usage["entry_bytes"] == entry_total
+    assert usage["block_compressed_bytes"] == usage["block_decompressed_bytes"] == entry_total
+    assert usage["objects"] == snapshot.studio.object_count == 2
+    assert usage["post_load_object_bytes"] == sum(
+        o.byte_size for o in snapshot.studio.objects()
+    )
+    assert usage["block_attempts"] == len(entries)
+    assert usage["block_checks"] > usage["block_attempts"]
+    assert usage["serialized_metadata_bytes"] == 2 * metadata_size
+    assert usage["serialized_parser_allocation_bytes"] > usage["serialized_metadata_bytes"]
+    assert usage["omitted_sprite_atlases"] == 0
+
+    # LZ4 blocks make compressed and decompressed bytes differ, so the two
+    # figures cannot be exchanged unnoticed, and the same entries give the same
+    # collection through either block kind.
+    compressed_bundle = unityfs_v8_bundle(entries, lz4=True)
+    compressed = load(compressed_bundle, sha256_bytes(compressed_bundle))
+    packed = sum(len(lz4_literals(payload)) for _, payload in entries)
+    assert packed != entry_total
+    assert compressed.usage["block_compressed_bytes"] == packed
+    assert compressed.usage["block_decompressed_bytes"] == entry_total
+    assert compressed.usage["entry_bytes"] == entry_total
+    assert [
+        (r.entry_ordinal, r.entry_size, r.kind, r.file_index, r.resource_index)
+        for r in compressed.entries
+    ] == [
+        (r.entry_ordinal, r.entry_size, r.kind, r.file_index, r.resource_index) for r in rows
+    ]
+    assert studio_signature(compressed.studio) == studio_signature(snapshot.studio)
+    default_budget = UnityFsSnapshot.default_budget()
+    assert snapshot.budget == default_budget and len(default_budget) == 30
+    assert all(type(value) is int and value > 0 for value in default_budget.values())
+
+    # Accessors hand out copies and nothing is assignable, so neither the
+    # mapping nor the collection it describes can be changed from Python.
+    copy_of_budget = snapshot.budget
+    copy_of_budget["maximum_entries"] = 0
+    copy_of_usage = snapshot.usage
+    copy_of_usage["objects"] = 10**9
+    assert snapshot.budget == default_budget and snapshot.usage == usage
+    for name, value in (
+        ("studio", None), ("entries", ()), ("sha256", b""), ("size", 0),
+        ("usage", {}), ("budget", {}),
+    ):
+        try:
+            setattr(snapshot, name, value)
+        except AttributeError:
+            pass
+        else:
+            raise AssertionError(f"UnityFsSnapshot.{name} must be read-only")
+    try:
+        rows[0].kind = "serialized_file"  # type: ignore[misc]
+    except AttributeError:
+        pass
+    else:
+        raise AssertionError("a loaded-entry row must be immutable")
+    expect_raises(TypeError, lambda: UnityFsSnapshot())  # type: ignore[call-arg]
+
+    # A limit can only be lowered, and the budget read back is the one applied.
+    exact = {"maximum_total_entry_bytes": usage["entry_bytes"]}
+    lowered = load(budget=exact)
+    assert lowered.budget["maximum_total_entry_bytes"] == usage["entry_bytes"]
+    assert {k: v for k, v in lowered.budget.items() if k not in exact} == {
+        k: v for k, v in default_budget.items() if k not in exact
+    }
+    exceeded = expect_raises(
+        UnityFsBudgetExceededError,
+        lambda: load(budget={"maximum_total_entry_bytes": usage["entry_bytes"] - 1}),
+    )
+    assert isinstance(exceeded, UnityFsSnapshotError)
+    assert getattr(exceeded, "category") == "total_entry_bytes"
+    assert getattr(
+        expect_raises(
+            UnityFsBudgetExceededError,
+            lambda: load(budget={"maximum_entry_bytes": len(resource) - 1}),
+        ),
+        "category",
+    ) == "entry_bytes"
+    # An oversized snapshot gets the typed error the loader itself gives.
+    assert getattr(
+        expect_raises(
+            UnityFsBudgetExceededError,
+            lambda: load(budget={"maximum_snapshot_bytes": len(bundle) - 1}),
+        ),
+        "category",
+    ) == "snapshot_bytes"
+    assert load(budget={"maximum_snapshot_bytes": len(bundle)}).size == len(bundle)
+    ceiling = default_budget["maximum_entries"]
+    expect_raises(ValueError, lambda: load(budget={"maximum_entries": ceiling + 1}), "lowered")
+    assert load(budget={"maximum_entries": ceiling}).budget == default_budget
+    expect_raises(ValueError, lambda: load(budget={"maximum_unknown": 1}), "unknown budget limit")
+    # A wrong type is a TypeError; a right type out of range is a ValueError.
+    expect_raises(ValueError, lambda: load(budget={"maximum_entries": -1}), "non-negative")
+    expect_raises(ValueError, lambda: load(budget={"maximum_entries": 2**64}), "non-negative")
+    for wrong in (1.5, "5", None, b"5", [5]):
+        expect_raises(
+            TypeError, lambda: load(budget={"maximum_entries": wrong}), "must be an integer"
+        )
+    expect_raises(TypeError, lambda: load(budget={"maximum_entries": True}), "not a bool")
+    expect_raises(TypeError, lambda: load(budget={1: 1}), "keys must be strings")
+    expect_raises(TypeError, lambda: load(budget=[("maximum_entries", 1)]))
+
+    # Every limit lowered to zero fails, or loads, exactly as Core classifies
+    # it. Six limits are enforced while parsing or indexing rather than by the
+    # work ledger, so they surface as a load failure and not as a budget one;
+    # lowering any other field raises the budget error for its category.
+    zero_outcomes = {
+        "maximum_snapshot_bytes": ("budget", "snapshot_bytes"),
+        "maximum_uncompressed_bundle_bytes": ("budget", "uncompressed_bundle_bytes"),
+        "maximum_entry_bytes": ("budget", "entry_bytes"),
+        "maximum_total_entry_bytes": ("budget", "total_entry_bytes"),
+        "maximum_metadata_bytes": ("load", "invalid_data"),
+        "maximum_blocks": ("load", "invalid_data"),
+        "maximum_entries": ("load", "invalid_data"),
+        "maximum_objects_per_entry": ("budget", "objects"),
+        "maximum_total_objects": ("budget", "objects"),
+        "maximum_total_serialized_metadata_bytes": ("budget", "serialized_parser_work"),
+        "maximum_total_types": ("budget", "serialized_parser_work"),
+        "maximum_total_script_types": ("ok", None),
+        "maximum_total_externals": ("ok", None),
+        "maximum_total_reference_types": ("ok", None),
+        "maximum_total_type_dependencies": ("ok", None),
+        "maximum_total_type_tree_nodes": ("ok", None),
+        "maximum_total_type_tree_string_buffer_bytes": ("ok", None),
+        "maximum_total_materialized_string_bytes": ("budget", "serialized_parser_work"),
+        "maximum_total_resolved_string_bytes": ("ok", None),
+        "maximum_total_parser_allocation_bytes": ("budget", "serialized_parser_work"),
+        "maximum_compressed_block_bytes": ("budget", "block_work"),
+        "maximum_decompressed_block_bytes": ("budget", "block_work"),
+        "maximum_block_attempts": ("budget", "block_work"),
+        "maximum_block_checks": ("budget", "block_work"),
+        "maximum_post_load_object_bytes": ("budget", "post_load_object_bytes"),
+        "maximum_post_load_container_assignments": ("ok", None),
+        "maximum_post_load_name_assignments": ("load", "invalid_data"),
+        "maximum_post_load_name_bytes": ("load", "invalid_data"),
+        "maximum_post_load_index_bytes": ("load", "invalid_data"),
+        "maximum_post_load_sprite_atlas_entries": ("ok", None),
+    }
+    assert set(zero_outcomes) == set(default_budget), "classify every Core budget field"
+    for field, (outcome, detail) in zero_outcomes.items():
+        if outcome == "ok":
+            # Nothing in this fixture needs the resource, so zero is enough.
+            assert load(budget={field: 0}).budget[field] == 0
+        elif outcome == "budget":
+            refusal = expect_raises(UnityFsBudgetExceededError, lambda: load(budget={field: 0}))
+            assert getattr(refusal, "category") == detail, field
+        else:
+            refusal = expect_raises(UnityFsLoadError, lambda: load(budget={field: 0}))
+            assert getattr(refusal, "kind") == detail, field
+
+    # The digest decides before anything is parsed.
+    wrong = bytes(32)
+    mismatch = expect_raises(UnityFsDigestMismatchError, lambda: load(expected=wrong))
+    assert isinstance(mismatch, UnityFsSnapshotError)
+    assert getattr(mismatch, "expected_sha256") == wrong
+    assert getattr(mismatch, "actual_sha256") == digest
+    expect_raises(ValueError, lambda: load(expected=digest[:31]), "32 bytes")
+    expect_raises(TypeError, lambda: load(expected=digest.hex()))  # type: ignore[arg-type]
+    expect_raises(TypeError, lambda: load(data=bytearray(bundle)))  # type: ignore[arg-type]
+
+    # Refused shapes name their reason and, for a nested entry, its ordinal.
+    wrapped = gzip.compress(bundle)
+    refused = expect_raises(
+        UnityFsUnsupportedInputError, lambda: load(wrapped, sha256_bytes(wrapped))
+    )
+    assert getattr(refused, "kind") == "wrapped_or_embedded_root"
+    assert getattr(refused, "entry_ordinal") is None
+    asset_root = expect_raises(
+        UnityFsUnsupportedInputError, lambda: load(serialized, sha256_bytes(serialized))
+    )
+    assert getattr(asset_root, "kind") == "root_not_bundle"
+    other_version = bytearray(bundle)
+    other_version[8:12] = struct.pack(">I", 7)
+    other_version = bytes(other_version)
+    assert getattr(
+        expect_raises(
+            UnityFsUnsupportedInputError,
+            lambda: load(other_version, sha256_bytes(other_version)),
+        ),
+        "kind",
+    ) == "root_not_unityfs_v8"
+    nested_root = unityfs_v8_bundle([("CAB-0/first", serialized), ("CAB-0/inner", bundle)])
+    nested = expect_raises(
+        UnityFsUnsupportedInputError, lambda: load(nested_root, sha256_bytes(nested_root))
+    )
+    assert getattr(nested, "kind") == "nested_container"
+    assert getattr(nested, "entry_ordinal") == 1
+
+    # Malformed bytes and a missing capability stay distinct Core error families.
+    truncated = bundle[:-20]
+    malformed = expect_raises(
+        UnityFsLoadError, lambda: load(truncated, sha256_bytes(truncated))
+    )
+    assert isinstance(malformed, UnityFsSnapshotError)
+    assert getattr(malformed, "kind") == "invalid_data"
+    # A header cut short is Core's I/O family (an unexpected end of input).
+    cut_header = bundle[:40]
+    assert getattr(
+        expect_raises(
+            UnityFsLoadError, lambda: load(cut_header, sha256_bytes(cut_header))
+        ),
+        "kind",
+    ) == "io"
+    needs_decoder = unityfs_v8_bundle([("CAB-0/first", serialized)], block_flags=[0x0F])
+    assert getattr(
+        expect_raises(
+            UnityFsLoadError, lambda: load(needs_decoder, sha256_bytes(needs_decoder))
+        ),
+        "kind",
+    ) == "unsupported"
+    for failure in (exceeded, mismatch, refused, malformed):
+        assert not isinstance(failure, (ValueError, TypeError))
+    # The attributes a raised error carries are exactly the ones the installed
+    # stub declares for its class.
+    for failure in (exceeded, mismatch, refused, malformed):
+        assert set(vars(failure)) == stub_exception_attributes(type(failure).__name__)
+    assert set(vars(exceeded)) == {"category"} and set(vars(malformed)) == {"kind"}
+
+    # Argument handling shared with the other in-memory constructors.
+    expect_raises(ValueError, lambda: load(unity_version="not-a-unity-version"), "parse Unity version")
+    expect_raises(ValueError, lambda: load(label="x" * (1_048_576 + 1)), "snapshot label")
+    assert load(unity_version=None).size == len(bundle)
+    assert load(strict_unity_versions=True).size == len(bundle)
+    expect_raises(TypeError, lambda: UnityFsSnapshot.load(bundle, digest))  # type: ignore[call-arg]
+
+    # Hashing and parsing release the GIL: a large resource keeps the Rust call
+    # busy long enough for a waiting Python thread to run.
+    big_resource = (b"opaque-resource-bytes." * 1_600_000)[: 16 * 1024 * 1024]
+    big = unityfs_v8_bundle([("CAB-0/big.resS", big_resource), ("CAB-0/first", serialized)])
+    big_digest = sha256_bytes(big)
+    loaded = assert_constructor_releases_gil(
+        lambda: load(big, big_digest), "UnityFsSnapshot.load"
+    )
+    assert loaded.size == len(big)
+
 def main() -> None:
+    check_unityfs_snapshot()
     assert_schema_construction_releases_gil()
     check_byte_array_type_tree_json()
     assert AnimationClip.__name__ == "AnimationClip"

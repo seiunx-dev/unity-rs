@@ -128,9 +128,21 @@ def main() -> None:
         public_stub_members = {
             name for name in declared_members if not name.startswith("_")
         }
+        checked_stub_members = public_stub_members
+        if issubclass(runtime_class, BaseException):
+            # An exception's detail lives on its instances, which the class
+            # cannot list, and the builtin base contributes `args`,
+            # `with_traceback` and friends. The raised attributes are checked
+            # against the stub where the exceptions are raised, in python_api.py.
+            runtime_members -= {
+                name for name in dir(BaseException) if not name.startswith("_")
+            }
+            checked_stub_members = {
+                name for name in public_stub_members if name in stub_class_methods[class_name]
+            }
         missing_members = sorted(runtime_members - public_stub_members)
         assert not missing_members, (class_name, missing_members)
-        phantom_members = sorted(public_stub_members - runtime_members)
+        phantom_members = sorted(checked_stub_members - runtime_members)
         assert not phantom_members, (class_name, phantom_members)
 
     # PyO3 exposes a real inspectable signature only when the signature macro
@@ -139,10 +151,14 @@ def main() -> None:
     # actually used 512 MiB. Compare every literal default on the main class so
     # signatures remain one contract rather than two independently edited
     # documents.
-    for method_name, stub_method in stub_class_methods["UnityRs"].items():
+    for class_name, method_name, stub_method in (
+        (class_name, method_name, stub_method)
+        for class_name in ("UnityRs", "UnityFsSnapshot")
+        for method_name, stub_method in stub_class_methods[class_name].items()
+    ):
         if method_name.startswith("_"):
             continue
-        runtime_method = getattr(unity_rs.UnityRs, method_name)
+        runtime_method = getattr(getattr(unity_rs, class_name), method_name)
         if not callable(runtime_method):
             continue
         signature = inspect.signature(runtime_method)
@@ -170,7 +186,7 @@ def main() -> None:
             except (ValueError, TypeError):
                 continue
             parameter = signature.parameters.get(parameter_name)
-            assert parameter is not None, (method_name, parameter_name, signature)
+            assert parameter is not None, (class_name, method_name, parameter_name, signature)
             assert parameter.default is not inspect.Parameter.empty, (
                 method_name,
                 parameter_name,

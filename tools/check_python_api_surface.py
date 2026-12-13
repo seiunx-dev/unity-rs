@@ -24,6 +24,7 @@ CORE_SNAPSHOT_SOURCE = ROOT / "crates/unity-rs-core/src/loader/unityfs_snapshot.
 CORE_LIB_SOURCE = ROOT / "crates/unity-rs-core/src/lib.rs"
 CORE_LOADER_SOURCE = ROOT / "crates/unity-rs-core/src/loader.rs"
 PYTHON_BINDING = ROOT / "crates/unity-rs-python/src/lib.rs"
+PYTHON_SNAPSHOT_BINDING = ROOT / "crates/unity-rs-python/src/unityfs_snapshot.rs"
 
 PY_READ_RESOURCE = "UnityRs.read_resource"
 PY_READ_RAW = "UnityRs.read_raw"
@@ -183,41 +184,63 @@ CORE_AUDIT_BUNDLE_RUST_ONLY_DISPOSITION = {
     "bundle::BlocksInfoObservation": "Rust-only exact known-field consumption observation",
 }
 
-# The bounded owned-snapshot loader is a Rust-only Core entry point. Its
-# companion mapping describes one immutable collection by position and
-# explicitly does not prove resource, external, or AnimationClip coverage, so
-# binding it before an application schema and evidence rules are reviewed would
-# invite callers to read the mapping as completeness. Associated items are
-# keyed by their owning type, so a same-name item on another type needs its
-# own row.
-CORE_SNAPSHOT_RUST_ONLY_DISPOSITION = {
-    "unityfs_snapshot::UnityFsRuntimeBudget": (
-        "Rust-only fail-closed runtime budget; defaults equal the audit limits"
+# The bounded owned-snapshot loader is bound to Python as ``UnityFsSnapshot``.
+# The binding forwards the caller's expected digest and budget to the Core
+# loader, returns the loader's own entry mapping and usage, and builds
+# ``UnityFsSnapshot.studio`` from a clone of the very collection that mapping
+# describes. The mapping describes one immutable collection by position and
+# explicitly does not prove resource, external or AnimationClip coverage, so
+# the stub says so and the class has no mutator. Associated items are keyed by
+# their owning type, so a same-name item on another type needs its own row.
+# Every row names the Python symbol that carries the Core capability; the
+# stub must declare it. The Node binding classifies the same Core items as
+# Rust-only in its own table.
+CORE_SNAPSHOT_TO_PYTHON = {
+    "unityfs_snapshot::UnityFsRuntimeBudget": "UnityFsSnapshot.budget",
+    "unityfs_snapshot::UnityFsRuntimeOptions": "UnityFsSnapshot.load",
+    "unityfs_snapshot::UnityFsBudgetCategory": "UnityFsSnapshot.load",
+    "unityfs_snapshot::UnityFsUnsupportedInput": "UnityFsSnapshot.load",
+    "unityfs_snapshot::UnityFsSnapshotError": "UnityFsSnapshot.load",
+    "unityfs_snapshot::UnityFsEntryDisposition": "UnityFsSnapshot.entries",
+    "unityfs_snapshot::UnityFsLoadedEntry": "UnityFsLoadedEntry",
+    "unityfs_snapshot::UnityFsRuntimeUsage": "UnityFsSnapshot.usage",
+    "unityfs_snapshot::UnityFsSnapshotLoad": "UnityFsSnapshot",
+    "unityfs_snapshot::AssetCollection::load_unityfs_v8_snapshot": "UnityFsSnapshot.load",
+    "unityfs_snapshot::UnityFsSnapshotLoad::collection": "UnityFsSnapshot.studio",
+    "unityfs_snapshot::UnityFsSnapshotLoad::entries": "UnityFsSnapshot.entries",
+    "unityfs_snapshot::UnityFsSnapshotLoad::file_index_for_entry": (
+        "UnityFsSnapshot.file_index_for_entry"
     ),
-    "unityfs_snapshot::UnityFsRuntimeOptions": "Rust-only bounded snapshot load options",
-    "unityfs_snapshot::UnityFsBudgetCategory": "Rust-only exhausted-budget classification",
-    "unityfs_snapshot::UnityFsUnsupportedInput": (
-        "Rust-only explicit refusal of nested, wrapped and non-v8 inputs"
+    "unityfs_snapshot::UnityFsSnapshotLoad::entry_ordinal_for_file": (
+        "UnityFsSnapshot.entry_ordinal_for_file"
     ),
-    "unityfs_snapshot::UnityFsSnapshotError": "Rust-only typed snapshot load failure",
-    "unityfs_snapshot::UnityFsEntryDisposition": (
-        "Rust-only position the real loader gave one root entry"
-    ),
-    "unityfs_snapshot::UnityFsLoadedEntry": "Rust-only root entry ordinal to table position row",
-    "unityfs_snapshot::UnityFsRuntimeUsage": "Rust-only budget consumption for calibration",
-    "unityfs_snapshot::UnityFsSnapshotLoad": (
-        "Rust-only immutable collection plus companion mapping with no completeness claim"
-    ),
-    "unityfs_snapshot::AssetCollection::load_unityfs_v8_snapshot": (
-        "AssetCollection constructor for one owned snapshot; intentionally not wired to Python"
-    ),
-    "unityfs_snapshot::UnityFsSnapshotLoad::collection": "UnityFsSnapshotLoad accessor to the shared collection",
-    "unityfs_snapshot::UnityFsSnapshotLoad::entries": "UnityFsSnapshotLoad accessor to the entry mapping",
-    "unityfs_snapshot::UnityFsSnapshotLoad::file_index_for_entry": "UnityFsSnapshotLoad ordinal to file_index lookup",
-    "unityfs_snapshot::UnityFsSnapshotLoad::entry_ordinal_for_file": "UnityFsSnapshotLoad file_index to ordinal lookup",
-    "unityfs_snapshot::UnityFsSnapshotLoad::snapshot_sha256": "UnityFsSnapshotLoad verified digest accessor",
-    "unityfs_snapshot::UnityFsSnapshotLoad::snapshot_bytes": "UnityFsSnapshotLoad owned snapshot size accessor",
-    "unityfs_snapshot::UnityFsSnapshotLoad::usage": "UnityFsSnapshotLoad budget consumption accessor",
+    "unityfs_snapshot::UnityFsSnapshotLoad::snapshot_sha256": "UnityFsSnapshot.sha256",
+    "unityfs_snapshot::UnityFsSnapshotLoad::snapshot_bytes": "UnityFsSnapshot.size",
+    "unityfs_snapshot::UnityFsSnapshotLoad::usage": "UnityFsSnapshot.usage",
+}
+CORE_SNAPSHOT_DISPOSITION = {
+    key: f"Python: {symbol}" for key, symbol in CORE_SNAPSHOT_TO_PYTHON.items()
+}
+
+# The only receivers in the Python crate that take ``&mut self``: three lazy
+# iterators advance their own cursor, and the bounded output sink appends to
+# its own buffer. Every other class is frozen, so no Python-reachable method
+# mutates a loaded collection or the snapshot mapping describing it.
+# The classes allowed to be non-frozen: exactly the three iterators.
+UNFROZEN_PYCLASSES = {"FileIterator", "ObjectIterator", "ResourceIterator"}
+
+# Interior mutability the snapshot module must not use: a frozen class that
+# hides a ``Mutex`` or ``Cell`` is still mutable from Python.
+SNAPSHOT_INTERIOR_MUTABILITY = re.compile(
+    r"\b(?:Mutex|RwLock|RefCell|Cell|OnceCell|OnceLock|Atomic\w+|UnsafeCell)\b"
+)
+
+MUTABLE_RECEIVERS = {
+    "PyFileIterator::__next__",
+    "PyObjectIterator::__next__",
+    "PyResourceIterator::__next__",
+    "BoundedPythonOutput::write",
+    "BoundedPythonOutput::flush",
 }
 
 CORE_IMPL_RANGES = (
@@ -488,13 +511,14 @@ def public_stub_members(source: str) -> tuple[set[str], set[str]]:
 
 
 def public_stub_symbols(source: str) -> set[str]:
-    """Return qualified class members and module functions from the stub."""
+    """Return class names, qualified class members and module functions from the stub."""
     tree = ast.parse(source, feature_version=(3, 9))
     symbols: set[str] = set()
     for node in tree.body:
         if isinstance(node, ast.FunctionDef) and not node.name.startswith("_"):
             symbols.add(node.name)
         elif isinstance(node, ast.ClassDef):
+            symbols.add(node.name)
             for member in node.body:
                 if isinstance(member, ast.FunctionDef):
                     symbols.add(f"{node.name}.{member.name}")
@@ -682,8 +706,82 @@ def validate_snapshot_api_disposition(
             f"(unclassified: {sorted(declared - expected)}; stale: {sorted(expected - declared)})"
         )
     if any(not reason.strip() for reason in disposition.values()):
-        raise AuditError("Core snapshot API dispositions require concrete Rust-only reasons")
+        raise AuditError("Core snapshot API dispositions require concrete reasons")
     return len(disposition)
+
+
+def validate_snapshot_python_targets(mapping: dict[str, str], stub_source: str) -> int:
+    """Require every Core snapshot item mapped to Python to exist in the stub."""
+    symbols = public_stub_symbols(stub_source)
+    missing = sorted(
+        f"{core} -> {target}" for core, target in mapping.items() if target not in symbols
+    )
+    if missing:
+        raise AuditError("missing Python snapshot targets: " + ", ".join(missing))
+    return len(mapping)
+
+
+def validate_snapshot_gil_boundary(source: str) -> None:
+    """Keep the whole snapshot load inside one detached closure.
+
+    The detached function takes no Python token, so it cannot need the GIL.
+    """
+    method = rust_braced_block(source, "fn load(")
+    detach_offset = method.find(PY_DETACH)
+    if detach_offset < 0:
+        raise AuditError("UnityFsSnapshot.load does not release the GIL")
+    detached = rust_parenthesized_call(method[detach_offset:], PY_DETACH)
+    if "load_snapshot_parts(" not in detached:
+        raise AuditError("UnityFsSnapshot.load runs the loader outside py.detach")
+    helper_header = source[source.index("fn load_snapshot_parts(") :].split("{", 1)[0]
+    if "Python<" in helper_header or "Bound<" in helper_header or "Py<" in helper_header:
+        raise AuditError("the detached snapshot loader must not take a Python token")
+    helper = rust_braced_block(source, "fn load_snapshot_parts(")
+    if "load_unityfs_v8_snapshot(" not in helper:
+        raise AuditError("the detached snapshot helper does not run the Core loader")
+    if (token := re.search(r"Python::attach|with_gil|Python<|Bound<|Py<|\bpy\.", helper)) is not None:
+        raise AuditError(
+            f"the detached snapshot helper must not reach for the GIL ({token.group(0)})"
+        )
+
+
+def validate_python_mutable_receivers(sources: dict[str, str]) -> int:
+    """Allow mutation only on the audited iterators and output sink.
+
+    Every ``#[pyclass]`` must be frozen except the three iterators, no source
+    may take a ``PyRefMut`` or ``slf: &mut`` receiver, and the snapshot module
+    may not hide interior mutability inside a frozen class.
+    """
+    found: set[str] = set()
+    for name, source in sources.items():
+        for declaration in re.finditer(r"#\[pyclass\(([^\]]*)\)\]", source):
+            arguments = declaration.group(1)
+            pyclass = re.search(r'name\s*=\s*"(\w+)"', arguments)
+            label = pyclass.group(1) if pyclass else arguments
+            if "frozen" not in arguments and label not in UNFROZEN_PYCLASSES:
+                raise AuditError(f"{name}: #[pyclass] {label} is not frozen")
+        if re.search(r"PyRefMut|self:\s*&mut|slf:\s*&mut", source):
+            raise AuditError(f"{name}: takes a mutable Python receiver")
+        if name.startswith("unityfs_snapshot") and SNAPSHOT_INTERIOR_MUTABILITY.search(source):
+            raise AuditError(f"{name}: the snapshot classes must not use interior mutability")
+    for source in sources.values():
+        owner: str | None = None
+        for line in source.splitlines():
+            if (impl := _IMPL_HEADER.match(line)) is not None:
+                owner = impl.group(1)
+            elif line.startswith("}"):
+                owner = None
+            if "&mut self" not in line:
+                continue
+            function = re.search(r"fn\s+([^\W\d]\w*)", line)
+            found.add(f"{owner}::{function.group(1) if function else '?'}")
+    unexpected = sorted(found - MUTABLE_RECEIVERS)
+    if unexpected:
+        raise AuditError(
+            "Python binding has mutable receivers outside the audited set: "
+            + ", ".join(unexpected)
+        )
+    return len(found)
 
 
 def consumed_members(source: str) -> tuple[set[str], set[str]]:
@@ -781,7 +879,18 @@ def main() -> None:
             CORE_SNAPSHOT_SOURCE.read_text(encoding="utf-8"),
             CORE_LOADER_SOURCE.read_text(encoding="utf-8"),
             CORE_LIB_SOURCE.read_text(encoding="utf-8"),
-            CORE_SNAPSHOT_RUST_ONLY_DISPOSITION,
+            CORE_SNAPSHOT_DISPOSITION,
+        )
+        validate_snapshot_python_targets(
+            CORE_SNAPSHOT_TO_PYTHON, STUB.read_text(encoding="utf-8")
+        )
+        snapshot_binding = PYTHON_SNAPSHOT_BINDING.read_text(encoding="utf-8")
+        validate_snapshot_gil_boundary(snapshot_binding)
+        mutable_receivers = validate_python_mutable_receivers(
+            {
+                path.name: path.read_text(encoding="utf-8")
+                for path in sorted(PYTHON_BINDING.parent.rglob("*.rs"))
+            }
         )
         validate_texture_gil_boundary(PYTHON_BINDING.read_text(encoding="utf-8"))
         validate_sprite_atlas_gil_boundary(
@@ -802,8 +911,9 @@ def main() -> None:
         "Python API surface audit passed "
         f"({methods} methods, {properties} properties; "
         f"{core_methods} Core methods classified, {rust_only} Rust-only; "
-        f"{audit_apis} evidence-only Core audit APIs and "
-        f"{snapshot_apis} bounded snapshot-loader APIs intentionally Rust-only; "
+        f"{audit_apis} evidence-only Core audit APIs intentionally Rust-only; "
+        f"{snapshot_apis} bounded snapshot-loader APIs bound to Python; "
+        f"{mutable_receivers} audited mutable receivers; "
         "texture rows, SpriteAtlas tables, binary payloads, Cubism JSON and "
         "result tables detached)"
     )

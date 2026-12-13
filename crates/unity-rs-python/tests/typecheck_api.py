@@ -68,6 +68,13 @@ from unity_rs import (
     SpriteSecondaryTexture,
     SpriteSettings,
     TexturedFbx,
+    UnityFsBudgetExceededError,
+    UnityFsDigestMismatchError,
+    UnityFsLoadError,
+    UnityFsLoadedEntry,
+    UnityFsSnapshot,
+    UnityFsSnapshotError,
+    UnityFsUnsupportedInputError,
     extract,
 )
 
@@ -436,3 +443,56 @@ def consume_public_api(
         extraction_report,
         extraction_metadata_bytes,
     )
+
+
+def consume_unityfs_snapshot(data: bytes, digest: bytes) -> None:
+    """The bounded snapshot loader, used as a strict caller would."""
+
+    ceiling: dict[str, int] = UnityFsSnapshot.default_budget()
+    try:
+        snapshot: UnityFsSnapshot = UnityFsSnapshot.load(
+            data,
+            digest,
+            label="root.bundle",
+            unity_version="2022.3.62f1",
+            budget={"maximum_entries": ceiling["maximum_entries"] // 2},
+            strict_unity_versions=True,
+        )
+    except UnityFsDigestMismatchError as mismatch:
+        expected: bytes = mismatch.expected_sha256
+        actual: bytes = mismatch.actual_sha256
+        print(expected, actual)
+        return
+    except UnityFsBudgetExceededError as exceeded:
+        category: str = exceeded.category
+        print(category)
+        return
+    except UnityFsUnsupportedInputError as unsupported:
+        reason: str = unsupported.kind
+        nested_entry: Optional[int] = unsupported.entry_ordinal
+        print(reason, nested_entry)
+        return
+    except UnityFsLoadError as failure:
+        family: str = failure.kind
+        print(family)
+        return
+    except UnityFsSnapshotError as error:
+        print(error)
+        return
+
+    studio: UnityRs = snapshot.studio
+    verified: bytes = snapshot.sha256
+    size: int = snapshot.size
+    rows: tuple[UnityFsLoadedEntry, ...] = snapshot.entries
+    applied: dict[str, int] = snapshot.budget
+    consumed: dict[str, int] = snapshot.usage
+    for row in rows:
+        ordinal: int = row.entry_ordinal
+        entry_size: int = row.entry_size
+        kind: str = row.kind
+        file_index: Optional[int] = row.file_index
+        resource_index: Optional[int] = row.resource_index
+        mapped: Optional[int] = snapshot.file_index_for_entry(ordinal)
+        print(entry_size, kind, file_index, resource_index, mapped)
+    first_file: Optional[int] = snapshot.entry_ordinal_for_file(0)
+    print(studio, verified, size, applied, consumed, first_file)
